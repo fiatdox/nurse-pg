@@ -63,6 +63,22 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
               AND a.admin_datetime >= ${start}::text::timestamp
               AND a.admin_datetime < ${start}::text::timestamp + INTERVAL '7 days'
             ORDER BY a.admin_datetime`;
+        /* ยาปฏิชีวนะ (กลุ่ม ANTIBIOTIC ในคำสั่งยา) ให้แพทย์เห็นว่าเริ่มวันไหน ใช้มากี่วันแล้ว
+           ไม่จำกัดแค่ 7 วันของใบ เพราะต้องรู้วันเริ่มของ course ที่เริ่มก่อนสัปดาห์นี้ด้วย
+           course_start = คำสั่งแรกของยาชื่อเดียวกัน (สั่งต่อ/เปลี่ยนขนาดยังนับวันต่อจากเดิม) */
+        const antibiotics = await nurse`
+            SELECT o.id, o.medication_name, o.route, o.dose_value::float8 AS dose_value, o.dose_unit, o.frequency_code,
+                   TO_CHAR(COALESCE(o.start_datetime, o.start_date::timestamp), 'YYYY-MM-DD"T"HH24:MI:SS') AS start_at,
+                   TO_CHAR(MIN(COALESCE(o.start_datetime, o.start_date::timestamp)) OVER (PARTITION BY LOWER(TRIM(o.medication_name))),
+                           'YYYY-MM-DD"T"HH24:MI:SS') AS course_start,
+                   TO_CHAR(o.end_date, 'YYYY-MM-DD') AS end_date,
+                   TO_CHAR(o.discontinued_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS discontinued_at,
+                   (SELECT TO_CHAR(MIN(a.admin_datetime), 'YYYY-MM-DD"T"HH24:MI:SS') FROM nursing_medication_admins a
+                     WHERE a.order_id = o.id AND a.is_deleted IS NOT TRUE AND a.status = 'given') AS first_given
+            FROM nursing_medication_orders o
+            WHERE o.an = ${an} AND o.is_deleted IS NOT TRUE AND o.drug_class = 'ANTIBIOTIC'
+              AND COALESCE(o.start_datetime, o.start_date::timestamp) < ${start}::text::timestamp + INTERVAL '7 days'
+            ORDER BY start_at, o.id`;
         /* ความปวดจากหน้าแบบประเมินความปวด (ลงรายละเอียด) — วาดรวมกับคะแนนจากสัญญาณชีพ */
         const pains = await nurse`
             SELECT TO_CHAR(record_datetime, 'YYYY-MM-DD"T"HH24:MI:SS') AS at,
@@ -84,6 +100,57 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
                   AND record_datetime >= ${start}::text::timestamp
                   AND record_datetime < ${start}::text::timestamp + INTERVAL '7 days'
                 ORDER BY record_datetime`;
+        } catch (e) {
+            if (!missingTable(e)) throw e;
+        }
+
+        /*
+          ค่าจาก central monitor ณ เวลาของช่อง (02, 06, 10, 14, 18, 22) — ใช้วาดช่องที่พยาบาลยังไม่ได้บันทึก
+          ไม่บันทึกลงสัญญาณชีพเอง (ต้องมีพยาบาลยืนยัน/ลงนาม) หน้าจอแสดงต่างจากค่าที่บันทึกแล้ว
+          ค่าทุกนาที: ใช้นาทีของเวลาช่องพอดี (คลาดได้ ±2 นาที) · BP เครื่องวัดเป็นรอบ ใช้ครั้งล่าสุดก่อนเวลาช่องในช่องเดียวกัน ไม่มีค่อยใช้ครั้งถัดไป
+          ยังไม่มีตาราง monitor (ยังไม่ได้ต่อเครื่อง) ก็แสดงใบได้ตามปกติ
+        */
+        let monitor: Record<string, unknown>[] = [];
+        try {
+            monitor = await nurse`
+                WITH slots AS (
+                    SELECT gs AS ts
+                    FROM generate_series(${start}::text::timestamp + INTERVAL '2 hours',
+                                         ${start}::text::timestamp + INTERVAL '7 days' - INTERVAL '1 minute',
+                                         INTERVAL '4 hours') gs
+                    WHERE gs <= (now() AT TIME ZONE 'Asia/Bangkok')
+                ),
+                mine AS (
+                    SELECT v.* FROM central_monitor_vital v
+                    WHERE v.observed_at >= ${start}::text::timestamp - INTERVAL '5 minutes'
+                      AND v.observed_at < ${start}::text::timestamp + INTERVAL '7 days'
+                      AND (v.vn = ${an} OR EXISTS (
+                            SELECT 1 FROM admission_list al
+                            WHERE al.an = ${an} AND al.hn = v.hn
+                              AND v.observed_at >= al.reg_datetime
+                              AND (al.discharge_datetime IS NULL OR v.observed_at <= al.discharge_datetime)))
+                )
+                SELECT TO_CHAR(s.ts, 'YYYY-MM-DD"T"HH24:MI:SS') AS at,
+                       TO_CHAR(m.observed_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS observed_at,
+                       m.temp::float8 AS t, COALESCE(m.pulse, m.hr)::float8 AS p, m.rr::float8 AS r, m.spo2::float8 AS spo2,
+                       COALESCE(b.abp_s, b.nbp_s)::float8 AS bp_s, COALESCE(b.abp_d, b.nbp_d)::float8 AS bp_d,
+                       TO_CHAR(b.observed_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS bp_at,
+                       NULLIF(concat_ws('/', m.ward_code, m.bed), '') AS device
+                FROM slots s
+                JOIN LATERAL (
+                    SELECT * FROM mine
+                    WHERE mine.observed_at BETWEEN s.ts - INTERVAL '2 minutes' AND s.ts + INTERVAL '2 minutes'
+                    ORDER BY abs(EXTRACT(EPOCH FROM mine.observed_at - s.ts)), mine.observed_at
+                    LIMIT 1
+                ) m ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT observed_at, nbp_s, nbp_d, abp_s, abp_d FROM mine
+                    WHERE mine.observed_at >= s.ts - INTERVAL '2 hours' AND mine.observed_at < s.ts + INTERVAL '2 hours'
+                      AND (mine.abp_s IS NOT NULL OR mine.nbp_s IS NOT NULL)
+                    ORDER BY (mine.observed_at > s.ts), abs(EXTRACT(EPOCH FROM mine.observed_at - s.ts))
+                    LIMIT 1
+                ) b ON TRUE
+                ORDER BY s.ts`;
         } catch (e) {
             if (!missingTable(e)) throw e;
         }
@@ -119,7 +186,7 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
 
         return {
             success: true,
-            data: { from, vitals, meds, pains, falls, shifts, daily, op_dates: opDates, storage_ready: storageReady },
+            data: { from, vitals, meds, antibiotics, pains, falls, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady },
         };
     } catch (error) {
         console.error('Get graphic sheet error:', error);

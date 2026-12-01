@@ -2,6 +2,7 @@ import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import { getRecordsAnalytics } from '../controllers/recordsAnalyticsController';
 import { getGraphicSheet, saveGraphicShift, saveGraphicDaily } from '../controllers/graphicSheetController';
+import { getMonitorVitals } from '../controllers/monitorVitalController';
 import {
     getAdmitRecordByAN,
     saveAdmitRecord,
@@ -19,6 +20,10 @@ import {
     deleteFallRisk,
 } from '../controllers/fallRiskController';
 import { getRrtByAN, saveRrt, updateRrt, deleteRrt } from '../controllers/rrtController';
+import { makeScoredHandlers } from '../controllers/scoredAssessmentController';
+import { makeFormHandlers, FORM_ROUTES } from '../controllers/recordFormsController';
+import { getChartByAN, getRevisions } from '../controllers/chartController';
+import { auditFromContext } from '../utils/auditLog';
 import {
     getVitalRecordsByAN,
     saveVitalRecord,
@@ -59,6 +64,31 @@ import {
     getMarAdmins, getMarSchedule, saveMarAdmin, reassessMarAdmin, deleteMarAdmin, getMarAnalytics,
 } from '../controllers/marController';
 
+/**
+ * route มาตรฐานของแบบบันทึก: GET /:an · POST / · PUT /:id · DELETE /:id
+ * แก้/ลบหลังล็อกต้องส่ง amend_reason (PUT ใน body, DELETE ใน query) — ไม่ส่งจะได้ 423 code AMEND_REASON_REQUIRED
+ */
+type RecordHandlers = Record<"getByAN" | "save" | "update" | "remove", unknown>;
+const recordRoutes = (path: string, h: RecordHandlers, title: string) => (app: Elysia) => app
+    .get(`/${path}/:an`, h.getByAN as never, {
+        params: t.Object({ an: t.String() }),
+        detail: { summary: `${title}: ดึงตาม AN (ใหม่สุดก่อน) พร้อมข้อมูลการลงนาม` },
+    })
+    .post(`/${path}`, h.save as never, {
+        body: t.Object({ an: t.String(), ward_code: t.String() }, { additionalProperties: true }),
+        detail: { summary: `${title}: บันทึกและลงนาม (ผู้ลงนามจาก token)` },
+    })
+    .put(`/${path}/:id`, h.update as never, {
+        params: t.Object({ id: t.String() }),
+        body: t.Object({ an: t.String(), ward_code: t.String() }, { additionalProperties: true }),
+        detail: { summary: `${title}: แก้ไข (เก็บฉบับเดิม · หลังล็อกต้องมี amend_reason)` },
+    })
+    .delete(`/${path}/:id`, h.remove as never, {
+        params: t.Object({ id: t.String() }),
+        query: t.Object({ amend_reason: t.Optional(t.String()) }),
+        detail: { summary: `${title}: ลบ (soft delete · เก็บฉบับเดิม · หลังล็อกต้องมี amend_reason)` },
+    });
+
 const MAR_ORDER_BODY = t.Object({
     an: t.String(), hn: t.Optional(t.String()), ward_code: t.String(), ward_name: t.Optional(t.String()),
     medication_name: t.String({ maxLength: 200 }), generic_name: t.Optional(t.String({ maxLength: 200 })),
@@ -76,6 +106,8 @@ const MAR_ORDER_BODY = t.Object({
 export const nursingRecordsRoutes = new Elysia({ prefix: '/api/v1/nursing-records' })
     .use(authMiddleware)
     .guard({ detail: { tags: ['Nursing Records'] } })
+    // audit log: ใครเปิดดู/บันทึก/แก้/ลบ/พิมพ์ เวชระเบียนของ AN ไหน (เฉพาะคำขอที่มี AN หรือ id)
+    .onAfterResponse(ctx => auditFromContext(ctx as never))
 
     .get('/admit/:an', getAdmitRecordByAN, {
         params: t.Object({ an: t.String() }),
@@ -196,6 +228,13 @@ export const nursingRecordsRoutes = new Elysia({ prefix: '/api/v1/nursing-record
             wards: t.Optional(t.Array(t.String(), { maxItems: 100 })),
         }),
         detail: { summary: 'ตัวชี้วัดการบริหารยา: ตรงเวลา ขาดมื้อ เหตุผลงดยา ยาความเสี่ยงสูง PRN การตรวจทานคำสั่ง' },
+    })
+
+    // ---------- ค่าจาก central monitor (ตัวช่วยกรอกสัญญาณชีพ ไม่บันทึกเอง) ----------
+    .get('/monitor/:an', getMonitorVitals, {
+        params: t.Object({ an: t.String({ maxLength: 20 }) }),
+        query: t.Object({ from: t.String({ maxLength: 19 }), to: t.String({ maxLength: 19 }) }),
+        detail: { summary: 'ค่ารายนาทีจาก central monitor ของ AN ในช่วงเวลา (ไม่เกิน 24 ชม.) — ใช้เติมฟอร์มสัญญาณชีพ' },
     })
 
     // ---------- ฟอร์มปรอท (graphic sheet) ----------
@@ -491,4 +530,27 @@ export const nursingRecordsRoutes = new Elysia({ prefix: '/api/v1/nursing-record
         params: t.Object({ an: t.String() }),
         query: t.Object({ status: t.Optional(t.String()) }),
         detail: { summary: 'แผนการพยาบาลของผู้ป่วย ใช้ผูกบันทึกกลับไปที่ข้อวินิจฉัย' },
+    })
+
+    // ---------- แบบประเมินที่ให้คะแนน (nursing_assessments) ----------
+    .use(recordRoutes('braden', makeScoredHandlers('braden'), 'Braden Scale'))
+    .use(recordRoutes('gcs', makeScoredHandlers('gcs'), 'GCS'))
+    .use(recordRoutes('mental-health', makeScoredHandlers('mental_health'), 'สุขภาพจิต (ST-5/2Q/9Q)'))
+
+    // ---------- แบบบันทึกอื่น (nursing_record_forms) ----------
+    .use(recordRoutes('handover', makeFormHandlers(FORM_ROUTES.handover), 'การส่งเวร (SBAR)'))
+    .use(recordRoutes('education', makeFormHandlers(FORM_ROUTES.education), 'การให้ความรู้'))
+    .use(recordRoutes('restraint', makeFormHandlers(FORM_ROUTES.restraint), 'การผูกยึด'))
+    .use(recordRoutes('special', makeFormHandlers(FORM_ROUTES.special), 'การดูแลพิเศษ'))
+    .use(recordRoutes('wound-care', makeFormHandlers(FORM_ROUTES['wound-care']), 'การทำแผล'))
+    .use(recordRoutes('discharge', makeFormHandlers(FORM_ROUTES.discharge), 'การจำหน่าย (หนึ่ง AN หนึ่งใบ)'))
+
+    // ---------- เวชระเบียนทั้งชุด + ประวัติการแก้ไข ----------
+    .get('/chart/:an', getChartByAN, {
+        params: t.Object({ an: t.String() }),
+        detail: { summary: 'เวชระเบียนทางการพยาบาลทั้งชุดของ AN สำหรับพิมพ์/PDF (บันทึก audit เป็น export)' },
+    })
+    .get('/revisions/:table/:id', getRevisions, {
+        params: t.Object({ table: t.String(), id: t.String() }),
+        detail: { summary: 'ประวัติการแก้ไขของแบบบันทึกหนึ่งรายการ (table = assessments | forms)' },
     });
