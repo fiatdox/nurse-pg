@@ -251,8 +251,14 @@ export const nursingRecordsRoutes = new Elysia({ prefix: '/api/v1/nursing-record
             intake_other2_label: t.Optional(t.Union([t.String({ maxLength: 200 }), t.Null()])), intake_other2_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])),
             urine_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])), drainage_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])), output_other1_label: t.Optional(t.Union([t.String({ maxLength: 200 }), t.Null()])), output_other1_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])),
             output_other2_label: t.Optional(t.Union([t.String({ maxLength: 200 }), t.Null()])), output_other2_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])),
+            blood_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])), blood_loss_ml: t.Optional(t.Union([t.Number(), t.String(), t.Null()])),
+            blood_items: t.Optional(t.Union([t.Array(t.Object({
+                product: t.String({ maxLength: 20 }),
+                units: t.Union([t.Number(), t.String(), t.Null()]),
+                ml: t.Union([t.Number(), t.String(), t.Null()]),
+            }), { maxItems: 20 }), t.Null()])),
         }),
-        detail: { summary: 'ฟอร์มปรอท: บันทึก/แก้สารน้ำเข้า-ออกของหนึ่งเวร' },
+        detail: { summary: 'ฟอร์มปรอท: บันทึก/แก้สารน้ำเข้า-ออกของหนึ่งเวร (รวมเลือดและส่วนประกอบของเลือด / เสียเลือด)' },
     })
     .put('/graphic/daily', saveGraphicDaily, {
         body: t.Object({

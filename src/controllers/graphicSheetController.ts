@@ -16,6 +16,11 @@ const PATIENT_TYPES = ['CI', 'SI', 'MI', 'CL'];
 
 /** ตารางของฟอร์มยังไม่ถูกสร้าง (ยังไม่รัน SQL) — หน้าจอยังแสดงส่วนสัญญาณชีพได้ แค่บอกว่ายังบันทึกส่วนอื่นไม่ได้ */
 const missingTable = (e: unknown) => (e as { code?: string })?.code === '42P01';
+/** ยังไม่ได้รัน SQL เพิ่มคอลัมน์ (เช่น คอลัมน์เลือดใน nursing_graphic_shift) */
+const missingColumn = (e: unknown) => (e as { code?: string })?.code === '42703';
+
+/** เลือดและส่วนประกอบของเลือด (รหัสตามธนาคารเลือด) */
+const BLOOD_PRODUCTS = ['PRC', 'LPRC', 'LDPRC', 'PC', 'LPPC', 'SDP', 'FFP', 'CRYO', 'CRP', 'WB'];
 
 /** ตัวเลขจำนวนเต็มในช่วง หรือ null (ช่องว่าง = ไม่ได้บันทึก ไม่ใช่ 0) */
 const intOrNull = (v: unknown, max: number) => {
@@ -159,14 +164,24 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
         let daily: Record<string, unknown>[] = [];
         let opDates: string[] = [];
         let storageReady = true;
+        let bloodReady = true;
         try {
-            shifts = await nurse`
+            const shiftSql = (blood: boolean) => nurse`
                 SELECT TO_CHAR(record_date, 'YYYY-MM-DD') AS record_date, shift,
                        oral_ml, parenteral_ml, intake_other1_label, intake_other1_ml, intake_other2_label, intake_other2_ml,
                        urine_ml, drainage_ml, output_other1_label, output_other1_ml, output_other2_label, output_other2_ml,
+                       ${blood ? nurse`blood_ml, blood_items, blood_loss_ml,` : nurse``}
                        updated_by_name, TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
                 FROM nursing_graphic_shift
                 WHERE an = ${an} AND record_date >= ${from}::date AND record_date < ${from}::date + 7`;
+            /* คอลัมน์เลือดมาจาก sql/2026-12-01_graphic_blood.sql — ยังไม่รันก็แสดงใบได้ (ไม่มีข้อมูลเลือด) */
+            try {
+                shifts = await shiftSql(true);
+            } catch (e) {
+                if (!missingColumn(e)) throw e;
+                bloodReady = false;
+                shifts = await shiftSql(false);
+            }
             daily = await nurse`
                 SELECT TO_CHAR(record_date, 'YYYY-MM-DD') AS record_date, stool_count, urine_count, patient_type,
                        weight_kg::float8 AS weight_kg, height_cm::float8 AS height_cm, diet, is_operation_day, note,
@@ -186,7 +201,7 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
 
         return {
             success: true,
-            data: { from, vitals, meds, antibiotics, pains, falls, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady },
+            data: { from, vitals, meds, antibiotics, pains, falls, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady, blood_ready: bloodReady },
         };
     } catch (error) {
         console.error('Get graphic sheet error:', error);
@@ -217,17 +232,38 @@ export const saveGraphicShift = async ({ body, set, user }: Context & { user?: u
         v[k] = textOrNull(b[k], 60);
     }
 
-    try {
-        await nurse`
+    /* เลือด: รายการถุง (ชนิด จำนวนยูนิต ml) · ml รวมคิดจากรายการเอง ไม่เชื่อยอดรวมจากหน้าจอเมื่อมีรายการ */
+    const rawItems = Array.isArray(b.blood_items) ? b.blood_items as Record<string, unknown>[] : [];
+    if (rawItems.length > 20) { set.status = 400; return { success: false, message: 'รายการเลือดเกิน 20 รายการต่อเวร' }; }
+    const bloodItems: { product: string; units: number; ml: number }[] = [];
+    for (const it of rawItems) {
+        const product = String(it?.product ?? '').toUpperCase();
+        const units = intOrNull(it?.units, 20);
+        const ml = intOrNull(it?.ml, 5000);
+        if (!BLOOD_PRODUCTS.includes(product)) { set.status = 400; return { success: false, message: `ชนิดเลือดไม่ถูกต้อง (${product || '-'})` }; }
+        if (units === null || Number.isNaN(units) || units < 1) { set.status = 400; return { success: false, message: `จำนวนยูนิตของ ${product} ไม่ถูกต้อง` }; }
+        if (ml === null || Number.isNaN(ml) || ml < 1) { set.status = 400; return { success: false, message: `ปริมาตรของ ${product} ไม่ถูกต้อง` }; }
+        bloodItems.push({ product, units, ml });
+    }
+    const bloodMl = bloodItems.length ? bloodItems.reduce((a, x) => a + x.ml, 0) : intOrNull(b.blood_ml, 20000);
+    const bloodLoss = intOrNull(b.blood_loss_ml, 20000);
+    if (Number.isNaN(bloodMl) || (bloodMl !== null && bloodMl > 20000) || Number.isNaN(bloodLoss)) {
+        set.status = 400; return { success: false, message: 'ปริมาตรเลือดไม่ถูกต้อง' };
+    }
+    const hasBlood = bloodItems.length > 0 || bloodMl !== null || bloodLoss !== null;
+
+    const upsert = (blood: boolean) => nurse`
             INSERT INTO nursing_graphic_shift (
                 an, ward_code, ward_name, record_date, shift,
                 oral_ml, parenteral_ml, intake_other1_label, intake_other1_ml, intake_other2_label, intake_other2_ml,
                 urine_ml, drainage_ml, output_other1_label, output_other1_ml, output_other2_label, output_other2_ml,
+                ${blood ? nurse`blood_ml, blood_items, blood_loss_ml,` : nurse``}
                 created_by, created_by_name, updated_by, updated_by_name)
             VALUES (
                 ${an}, ${textOrNull(b.ward_code, 20)}, ${textOrNull(b.ward_name, 200)}, ${String(b.record_date)}::date, ${String(b.shift)},
                 ${v.oral_ml}, ${v.parenteral_ml}, ${v.intake_other1_label}, ${v.intake_other1_ml}, ${v.intake_other2_label}, ${v.intake_other2_ml},
                 ${v.urine_ml}, ${v.drainage_ml}, ${v.output_other1_label}, ${v.output_other1_ml}, ${v.output_other2_label}, ${v.output_other2_ml},
+                ${blood ? nurse`${bloodMl}, ${bloodItems.length ? nurse.json(bloodItems) : null}, ${bloodLoss},` : nurse``}
                 ${actor.username}, ${actor.fullname}, ${actor.username}, ${actor.fullname})
             ON CONFLICT (an, record_date, shift) DO UPDATE SET
                 oral_ml = EXCLUDED.oral_ml, parenteral_ml = EXCLUDED.parenteral_ml,
@@ -236,9 +272,19 @@ export const saveGraphicShift = async ({ body, set, user }: Context & { user?: u
                 urine_ml = EXCLUDED.urine_ml, drainage_ml = EXCLUDED.drainage_ml,
                 output_other1_label = EXCLUDED.output_other1_label, output_other1_ml = EXCLUDED.output_other1_ml,
                 output_other2_label = EXCLUDED.output_other2_label, output_other2_ml = EXCLUDED.output_other2_ml,
+                ${blood ? nurse`blood_ml = EXCLUDED.blood_ml, blood_items = EXCLUDED.blood_items, blood_loss_ml = EXCLUDED.blood_loss_ml,` : nurse``}
                 ward_code = COALESCE(EXCLUDED.ward_code, nursing_graphic_shift.ward_code),
                 ward_name = COALESCE(EXCLUDED.ward_name, nursing_graphic_shift.ward_name),
                 updated_at = now(), updated_by = EXCLUDED.updated_by, updated_by_name = EXCLUDED.updated_by_name`;
+    try {
+        try {
+            await upsert(true);
+        } catch (e) {
+            if (!missingColumn(e)) throw e;
+            // ยังไม่ได้รัน SQL คอลัมน์เลือด: ไม่ได้กรอกเลือดก็บันทึกส่วนอื่นได้ตามเดิม
+            if (hasBlood) { set.status = 503; return { success: false, message: 'ยังไม่ได้เพิ่มคอลัมน์เลือดในฐานข้อมูล (ต้องรัน sql/2026-12-01_graphic_blood.sql ก่อน)' }; }
+            await upsert(false);
+        }
         return { success: true };
     } catch (error) {
         if (missingTable(error)) { set.status = 503; return { success: false, message: 'ยังไม่ได้สร้างตารางของฟอร์มปรอท (ต้องรัน SQL ก่อน)' }; }
