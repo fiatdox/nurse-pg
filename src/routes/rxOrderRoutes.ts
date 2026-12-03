@@ -6,7 +6,7 @@ import {
     resubmitRxOrder,
     listRxMissingHn, setRxOrderHn, editRxOrderHn, consultRxOrder, changeRxOrderWard, ackRxOrderWard,
 } from '../controllers/rxOrderController';
-import { readRxHn, listWardPatients } from '../controllers/rxHnReaderController';
+import { readRxHn, listWardPatients, logClientReadError } from '../controllers/rxHnReaderController';
 import { getRxRetention } from '../controllers/rxRetentionController';
 import { getRxDashboard } from '../controllers/rxDashboardController';
 import { getRxInr, getRxRenal } from '../controllers/rxRenalController';
@@ -48,8 +48,26 @@ export const rxOrderRoutes = new Elysia({ prefix: '/api/v1/rx' })
             source: t.Optional(t.String()),
             /* หอที่กำลังส่งใบ ใช้เรียงให้คนที่นอนอยู่หอนี้ขึ้นก่อน ไม่ได้ใช้กรองทิ้ง */
             ward: t.Optional(t.String()),
+            /* ข้อมูลเครื่อง client สำหรับสถิติ (rx_hn_read_log) — ไม่บังคับ */
+            device_id: t.Optional(t.String({ maxLength: 64 })),
+            client_prep_ms: t.Optional(t.String({ maxLength: 10 })),
+            client_cores: t.Optional(t.String({ maxLength: 5 })),
+            client_mem_gb: t.Optional(t.String({ maxLength: 6 })),
         }),
-        detail: { summary: 'อ่านเลข HN จากภาพใบสั่งยาแล้วยืนยันกับ HIS (ไม่บันทึกอะไร)' },
+        detail: { summary: 'อ่านเลข HN จากภาพใบสั่งยาแล้วยืนยันกับ HIS (ไม่เก็บภาพ/เลข HN · เก็บแค่สถิติเวลาและภาระเครื่อง)' },
+    })
+
+    .post('/read-hn-log', logClientReadError, {
+        body: t.Object({
+            stage: t.Union([t.Literal('prepare'), t.Literal('request')]),
+            error: t.Optional(t.String({ maxLength: 200 })),
+            ward: t.Optional(t.Union([t.String({ maxLength: 10 }), t.Number()])),
+            device_id: t.Optional(t.String({ maxLength: 64 })),
+            client_prep_ms: t.Optional(t.Number()),
+            client_cores: t.Optional(t.Number()),
+            client_mem_gb: t.Optional(t.Number()),
+        }),
+        detail: { summary: 'เครื่อง client รายงานการอ่าน HN ที่ไม่สำเร็จก่อนถึง server (สถิติ ไม่มีภาพ/เลข HN)' },
     })
 
     .post('/orders', createRxOrder, {

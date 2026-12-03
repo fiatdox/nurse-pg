@@ -1,3 +1,4 @@
+import { upsertShiftDailyRecord, softDeleteShiftDailyRecord } from '../utils/shiftDailyRecord';
 import { Context } from 'elysia';
 import { his, nurse } from '../db';
 import { RowDataPacket } from 'mysql2';
@@ -502,41 +503,11 @@ export const upsertAdmissionShiftDailyRecord = async ({ body, set, user }: Conte
     const recorded_by = actor?.userId ? Number(actor.userId) : null;
 
     try {
-        const existing = await nurse`
-            SELECT admission_shift_daily_record FROM admission_shift_daily_record
-            WHERE admission_list_id = ${admission_list_id}
-              AND shift_type_id = ${shift_type_id}
-              AND record_date = ${parsedDate}
-        `;
-
-        if (existing.length > 0) {
-            // ล้าง deleted_* ด้วย เพราะแถวที่เคยยกเลิกไว้ยังอยู่และติด unique key เดิม
-            // ถ้าไม่ล้าง พยาบาลที่ลบผิดแล้วจะลงข้อมูลกลับเข้าไปไม่ได้เลย
-            await nurse`
-                UPDATE admission_shift_daily_record
-                SET admission_shift_care_level_id = ${careLevelId},
-                    severity_level_id = ${severityLevelId},
-                    hn = ${hn ?? null},
-                    an = ${an ?? null},
-                    updated_by = ${recorded_by},
-                    updated_at = NOW(),
-                    deleted_at = NULL,
-                    deleted_by = NULL,
-                    delete_reason = NULL
-                WHERE admission_list_id = ${admission_list_id}
-                  AND shift_type_id = ${shift_type_id}
-                  AND record_date = ${parsedDate}
-            `;
-            return { success: true, message: 'อัพเดทข้อมูลเรียบร้อยแล้ว' };
-        } else {
-            await nurse`
-                INSERT INTO admission_shift_daily_record
-                    (admission_list_id, shift_type_id, admission_shift_care_level_id, severity_level_id, record_date, hn, an, recorded_by, created_at)
-                VALUES
-                    (${admission_list_id}, ${shift_type_id}, ${careLevelId}, ${severityLevelId}, ${parsedDate}, ${hn ?? null}, ${an ?? null}, ${recorded_by}, NOW())
-            `;
-            return { success: true, message: 'บันทึกข้อมูลเรียบร้อยแล้ว' };
-        }
+        const result = await upsertShiftDailyRecord({
+            admission_list_id, shift_type_id, date: parsedDate,
+            careLevelId, severityLevelId, hn: hn ?? null, an: an ?? null, actorUserId: recorded_by,
+        });
+        return { success: true, message: result === 'updated' ? 'อัพเดทข้อมูลเรียบร้อยแล้ว' : 'บันทึกข้อมูลเรียบร้อยแล้ว' };
     } catch (error) {
         console.error('Upsert admission shift daily record error:', error);
         set.status = 500;
@@ -571,25 +542,17 @@ export const deleteAdmissionShiftDailyRecord = async ({ body, set, user }: Conte
     const cleanReason = (sanitizeHTML(String(reason ?? '').trim()) ?? '').slice(0, 500) || null;
 
     try {
-        const removed = await nurse`
-            UPDATE admission_shift_daily_record
-            SET deleted_at = NOW(),
-                deleted_by = ${deletedBy},
-                delete_reason = ${cleanReason}
-            WHERE admission_list_id = ${admission_list_id}
-              AND shift_type_id = ${shift_type_id}
-              AND record_date = ${parsedDate}
-              AND deleted_at IS NULL
-            RETURNING admission_shift_daily_record
-        `;
+        const removed = await softDeleteShiftDailyRecord({
+            admission_list_id, shift_type_id, date: parsedDate, actorUserId: deletedBy, reason: cleanReason,
+        });
 
-        if (removed.length === 0) {
+        if (removed === 0) {
             // ไม่ถือเป็นข้อผิดพลาด หน้าจออาจกดซ้ำหรือรายการถูกยกเลิกไปแล้ว
             // ปลายทางที่ต้องการคือ "ไม่มีรายการนี้แล้ว" ซึ่งก็เป็นจริงอยู่
             return { success: true, message: 'ไม่พบรายการที่ต้องยกเลิก อาจถูกยกเลิกไปแล้ว', removed: 0 };
         }
 
-        return { success: true, message: 'ยกเลิกรายการเรียบร้อยแล้ว', removed: removed.length };
+        return { success: true, message: 'ยกเลิกรายการเรียบร้อยแล้ว', removed };
     } catch (error) {
         console.error('Delete admission shift daily record error:', error);
         set.status = 500;

@@ -1,7 +1,7 @@
 import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import { getRecordsAnalytics } from '../controllers/recordsAnalyticsController';
-import { getGraphicSheet, saveGraphicShift, saveGraphicDaily } from '../controllers/graphicSheetController';
+import { getGraphicSheet, saveGraphicShift, saveGraphicDaily, saveGraphicFte } from '../controllers/graphicSheetController';
 import { getMonitorVitals } from '../controllers/monitorVitalController';
 import {
     getAdmitRecordByAN,
@@ -259,6 +259,14 @@ export const nursingRecordsRoutes = new Elysia({ prefix: '/api/v1/nursing-record
             }), { maxItems: 20 }), t.Null()])),
         }),
         detail: { summary: 'ฟอร์มปรอท: บันทึก/แก้สารน้ำเข้า-ออกของหนึ่งเวร (รวมเลือดและส่วนประกอบของเลือด / เสียเลือด)' },
+    })
+    .put('/graphic/fte', saveGraphicFte, {
+        body: t.Object({
+            an: t.String({ maxLength: 20 }), record_date: t.String({ maxLength: 10 }), shift: t.String({ maxLength: 10 }),
+            severity_level_id: t.Union([t.Number(), t.Null()]),
+            care_level_id: t.Union([t.Number(), t.Null()]),
+        }),
+        detail: { summary: 'ฟอร์มปรอท: ระดับผู้ป่วย (Level 1–5) และการดูแล (ปกติ/O2/HFNC/Vent) ของหนึ่งเวร — ลงตารางเดียวกับหน้าบันทึกประจำวัน ใช้คิด FTE · ว่างทั้งคู่ = ยกเลิกรายการของเวรนั้น' },
     })
     .put('/graphic/daily', saveGraphicDaily, {
         body: t.Object({

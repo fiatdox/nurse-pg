@@ -3,6 +3,7 @@ import { openapi } from "@elysiajs/openapi";
 import { corsMiddleware } from "./middlewares/corsMiddleware";
 import { securityMiddleware } from "./middlewares/securityMiddleware";
 import { loggerMiddleware } from "./middlewares/loggerMiddleware";
+import { metricsMiddleware } from "./middlewares/metricsMiddleware";
 import { authRoutes } from "./routes/authRoutes";
 import { icRoutes } from "./routes/icRoutes";
 import { systemRoutes } from "./routes/systemRoutes";
@@ -28,6 +29,7 @@ const app = new Elysia()
   .use(corsMiddleware)
   .use(securityMiddleware)
   .use(loggerMiddleware)
+  .use(metricsMiddleware)
   .use(
     openapi({
       path: "/docs",

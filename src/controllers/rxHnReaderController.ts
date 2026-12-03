@@ -7,6 +7,8 @@ import { sanitizeHTML } from '../utils/sanitize';
 import { HN_LENGTH, padHn } from '../utils/hn';
 import { paddleRecognize } from '../utils/paddleOcr';
 import { rxOcrEngine, type OcrEngine } from './systemSettingsController';
+import { loadBetween, loadSnap, memInfo, recentCpuPct, recordOcrJob, recordOcrQueue } from '../utils/serverLoad';
+import { clientFields, requestOrigin, writeReadLog, type ReadOutcome } from '../utils/rxHnReadLog';
 
 /**
  * อ่านเลข HN จากภาพใบสั่งยา
@@ -124,11 +126,22 @@ const withTimeout = <T>(p: Promise<T>): Promise<T> => Promise.race([
   จึงต่อคิวไว้ งานที่สองรอให้งานแรกจบก่อนเสมอ
 */
 let queue: Promise<unknown> = Promise.resolve();
-const serialize = <T>(task: () => Promise<T>): Promise<T> => {
-    const next = queue.then(task, task);
-    queue = next.catch(() => undefined);
+/** งาน OCR ที่อยู่ในคิว (รวมตัวที่กำลังอ่าน) — เก็บลงสถิติว่าตอนคำขอมาถึงต้องรอกี่งาน */
+let pending = 0;
+const serialize = <T>(task: () => Promise<T>, onStart?: () => void): Promise<T> => {
+    pending++;
+    recordOcrQueue(pending);
+    let began = 0;
+    const run = () => { onStart?.(); began = performance.now(); return task(); };
+    const next = queue.then(run, run);
+    queue = next.finally(() => {
+        pending--;
+        /* หน้า Monitor backend: เวลาที่ตัวอ่าน OCR ไม่ว่าง */
+        if (began) recordOcrJob(performance.now() - began);
+    }).catch(() => undefined);
     return next;
 };
+export const ocrQueueDepth = () => pending;
 
 /**
  * แปลงข้อความที่อ่านได้เป็นเลข HN ที่เป็นไปได้
@@ -292,8 +305,23 @@ const verifyAgainstHis = async (candidates: string[], wardCode: string | null) =
     }
 };
 
-export const readRxHn = async ({ body, set }: Context) => {
-    const b = (body ?? {}) as { file?: File; roi?: File; candidates?: string; source?: string; ward?: string };
+type ReadCtx = Context & {
+    user?: { username?: string } | null;
+    server?: { requestIP?: (r: Request) => { address?: string } | null } | null;
+};
+
+export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) => {
+    const b = (body ?? {}) as { file?: File; roi?: File; candidates?: string; source?: string; ward?: string } & Record<string, unknown>;
+
+    /* สถิติ: ภาระเครื่องก่อนคำขอนี้มาถึง และคิว OCR ที่รออยู่ */
+    const t0 = performance.now();
+    const snap0 = loadSnap();
+    const cpuBefore = recentCpuPct();
+    const queueDepth = ocrQueueDepth();
+    let queueWait = 0;
+    let timedOut = false;
+    let roiMs: number | null = null;
+    let fullMs: number | null = null;
 
     /* เลขที่ฝั่งหน้าจออ่านมาได้เองจากชั้นข้อความใน PDF หรือจากบาร์โค้ด — แม่นกว่า OCR */
     const given = String(b.candidates ?? '')
@@ -318,9 +346,14 @@ export const readRxHn = async ({ body, set }: Context) => {
       PaddleOCR ตามที่แอดมินตั้งไว้ ถ้าโหลดไม่ขึ้นหรืออ่านพัง ถอยไปใช้ tesseract ในคำขอเดียวกัน
       พยาบาลไม่ควรต้องพิมพ์ HN เองเพียงเพราะเครื่องมือตัวที่สองมีปัญหา
     */
+    /* เข้าคิว OCR พร้อมจับเวลาที่ต้องรอ */
+    const queued = <T>(task: () => Promise<T>) => {
+        const at = performance.now();
+        return serialize(task, () => { queueWait += performance.now() - at; });
+    };
     const ocr = async (file: File): Promise<string> => {
         const buf = Buffer.from(await file.arrayBuffer());
-        const tesseract = () => serialize(async () => {
+        const tesseract = () => queued(async () => {
             const worker = await getWorker();
             const result = await withTimeout(worker.recognize(buf));
             return result.data.text;
@@ -329,10 +362,11 @@ export const readRxHn = async ({ body, set }: Context) => {
         try {
             if (engine === 'paddle') {
                 try {
-                    return await serialize(() => withTimeout(paddleRecognize(buf)));
+                    return await queued(() => withTimeout(paddleRecognize(buf)));
                 } catch (error) {
                     /* ข้อความ error ของไลบรารีพ่นซอร์สทั้งไฟล์ออกมา ตัดเหลือบรรทัดที่บอกสาเหตุ */
                     const m = error instanceof Error ? error.message : String(error);
+                    if (m.includes('OCR timeout')) timedOut = true;
                     console.error('PaddleOCR failed, falling back to tesseract:', m.split('\n').slice(-3).join(' ').slice(0, 300));
                     engine = 'tesseract';
                 }
@@ -340,6 +374,7 @@ export const readRxHn = async ({ body, set }: Context) => {
             return await tesseract();
         } catch (error) {
             const msg = String(error);
+            if (msg.includes('OCR timeout')) timedOut = true;
             /* ไม่มีไฟล์โมเดล = ยังไม่ได้ติดตั้ง ต่างจากอ่านแล้วไม่เจอ ต้องบอกให้ต่างกัน */
             ocrUnavailable = msg.includes('ENOENT') || msg.includes('traineddata');
             ocrFailed = true;
@@ -392,7 +427,9 @@ export const readRxHn = async ({ body, set }: Context) => {
         /* เลขจากบาร์โค้ด/ชั้นข้อความเป็นผู้ป่วยหอนี้ ไม่ต้อง OCR */
     } else if (roiFile && b.file instanceof File) {
         region = 'roi';
+        const tr = performance.now();
         const roiText = await ocr(roiFile);
+        roiMs = performance.now() - tr;
         const fromRoi = hnCandidatesFrom(roiText);
         for (const hn of fromRoi) roiHits.add(hn);
         for (const hn of strongHnsFrom(roiText)) strongHits.add(hn);
@@ -402,14 +439,18 @@ export const readRxHn = async ({ body, set }: Context) => {
             region = 'full';
             /* roi อ่านพังแต่ทั้งหน้าอ่านได้ ไม่นับว่าล้มเหลว */
             ocrFailed = false;
+            const tf = performance.now();
             ocrText = await ocr(b.file);
+            fullMs = performance.now() - tf;
             for (const hn of strongHnsFrom(ocrText)) strongHits.add(hn);
             /* เลขจาก roi นำหน้า แล้วต่อด้วยเลขจากทั้งหน้าที่ยังไม่ซ้ำ */
             await settle([...new Set([...fromRoi, ...hnCandidatesFrom(ocrText)])]);
         }
     } else if (b.file instanceof File) {
         region = 'full';
+        const tf = performance.now();
         ocrText = await ocr(b.file);
+        fullMs = performance.now() - tf;
         for (const hn of strongHnsFrom(ocrText)) strongHits.add(hn);
         await settle(hnCandidatesFrom(ocrText));
     } else {
@@ -453,6 +494,33 @@ export const readRxHn = async ({ body, set }: Context) => {
             || Number(!strongHits.has(x.hn)) - Number(!strongHits.has(y.hn))
             /* สถานะเท่ากัน เลขที่อยู่ตรงตำแหน่ง HN ของใบน่าเชื่อกว่าเลขที่อยู่กลางใบ */
             || Number(!roiHits.has(x.hn)) - Number(!roiHits.has(y.hn)));
+
+    /* สถิติ: ผลของครั้งนี้ + ภาระเครื่องระหว่างคำขอ (ไม่มีเลข HN ไม่มีชื่อ) */
+    const inWardCount = matches.filter(m => m.in_ward).length;
+    const outcome: ReadOutcome = inWardCount === 1 ? 'auto'
+        : inWardCount > 1 ? 'multi'
+            : ocrUnavailable ? 'unavailable'
+                : ocrFailed && timedOut ? 'timeout'
+                    : ocrFailed ? 'ocr_failed'
+                        : down ? 'his_down'
+                            : matches.length > 0 ? 'other_ward'
+                                : candidates.length > 0 ? 'no_match'
+                                    : 'no_digits';
+    const during = loadBetween(snap0, loadSnap());
+    const mem = memInfo();
+    writeReadLog({
+        username: user?.username ?? null,
+        ward: Number(b.ward) || null,
+        ...requestOrigin(request, server),
+        ...clientFields(b),
+        client_source: b.source,
+        engine, region, queue_depth: queueDepth, queue_wait_ms: queueWait,
+        roi_ms: roiMs, full_ms: fullMs, total_ms: performance.now() - t0,
+        cpu_before: cpuBefore, cpu_during: during.cpu, proc_cpu_during: during.proc,
+        mem_free_mb: mem.free_mb, rss_mb: mem.rss_mb,
+        timed_out: timedOut, ocr_failed: ocrFailed, ocr_unavailable: ocrUnavailable, his_down: down,
+        candidates: candidates.length, in_ward: inWardCount, outcome,
+    });
 
     return {
         success: true,
@@ -512,4 +580,24 @@ export const listWardPatients = async ({ query, set }: Context) => {
         console.error('List ward patients error:', error);
         return { success: true, data: [], his_down: true };
     }
+};
+
+/**
+ * เครื่อง client รายงานเองเมื่ออ่านไม่สำเร็จก่อนถึง server (เตรียมภาพพัง) หรือส่งไม่ถึง / server ตอบผิดพลาด
+ * คำขอแบบนี้ server ไม่เคยเห็น ถ้าไม่ให้ client รายงานเอง "บางเครื่องอ่านไม่ติด" จะไม่มีร่องรอยเลย
+ */
+export const logClientReadError = ({ body, request, server, user }: ReadCtx) => {
+    const b = (body ?? {}) as Record<string, unknown>;
+    writeReadLog({
+        username: user?.username ?? null,
+        ward: Number(b.ward) || null,
+        ...requestOrigin(request, server),
+        ...clientFields(b),
+        client_stage: String(b.stage ?? ''),
+        client_error: String(b.error ?? ''),
+        cpu_before: recentCpuPct(),
+        queue_depth: ocrQueueDepth(),
+        outcome: 'client_error',
+    });
+    return { success: true };
 };

@@ -1,6 +1,7 @@
 import type { Context } from 'elysia';
 import { nurse } from '../db';
 import { resolveActor } from '../utils/nursingRecord';
+import { upsertShiftDailyRecord, softDeleteShiftDailyRecord } from '../utils/shiftDailyRecord';
 
 /**
  * ฟอร์มปรอท (graphic sheet) — ใบสรุปสัญญาณชีพ ความปวด ยา และสารน้ำเข้า-ออก ทีละ 7 วัน
@@ -13,6 +14,47 @@ import { resolveActor } from '../utils/nursingRecord';
 const isDay = (s: unknown): s is string => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const SHIFTS = ['ดึก', 'เช้า', 'บ่าย'];
 const PATIENT_TYPES = ['CI', 'SI', 'MI', 'CL'];
+/** เวรของฟอร์มปรอท → shift_type_id ของระบบ FTE (admission_change_shift_types: 1 ดึก · 2 เช้า · 3 บ่าย) */
+const SHIFT_TYPE_ID: Record<string, number> = { 'ดึก': 1, 'เช้า': 2, 'บ่าย': 3 };
+const SHIFT_BY_ID: Record<number, string> = { 1: 'ดึก', 2: 'เช้า', 3: 'บ่าย' };
+
+/**
+ * ระดับผู้ป่วยรายเวร (FTE) ของ AN นี้ในสัปดาห์ของใบ
+ * อ่านจากตารางเดียวกับหน้าบันทึกประจำวัน ลงหน้าไหนก็เห็นทั้งสองหน้า
+ * stays = ช่วงที่ผู้ป่วยลงทะเบียนอยู่ในหอ (admission_list) — นอกช่วงนี้ FTE นับไม่ได้ หน้าจอจึงห้ามลง
+ */
+const loadFte = async (an: string, from: string) => {
+    const stays = await nurse`
+        SELECT admission_list_id, ward,
+               TO_CHAR(reg_datetime, 'YYYY-MM-DD') AS from_date,
+               TO_CHAR(discharge_datetime, 'YYYY-MM-DD') AS to_date
+        FROM admission_list WHERE an = ${an}
+        ORDER BY reg_datetime`;
+    const rows = await nurse`
+        SELECT TO_CHAR(r.record_date, 'YYYY-MM-DD') AS record_date, r.shift_type_id,
+               r.severity_level_id, r.admission_shift_care_level_id AS care_level_id,
+               TO_CHAR(COALESCE(r.updated_at, r.created_at), 'YYYY-MM-DD HH24:MI') AS updated_at
+        FROM admission_shift_daily_record r
+        JOIN admission_list al ON al.admission_list_id = r.admission_list_id
+        WHERE al.an = ${an} AND r.deleted_at IS NULL
+          AND r.record_date >= ${from}::date AND r.record_date < ${from}::date + 7`;
+    const levels = await nurse`
+        SELECT severity_level_id AS id, severity_level_name AS name, acuity_level_name AS acuity, care_hours::float8 AS care_hours
+        FROM admission_severity_level ORDER BY severity_level_id`;
+    const careLevels = await nurse`
+        SELECT admission_shift_care_level_id AS id, name FROM admission_shift_care_levels
+        WHERE is_active = 'Y' ORDER BY admission_shift_care_level_id`;
+    return {
+        stays: stays.map(r => ({ admission_list_id: r.admission_list_id, ward: r.ward, from: r.from_date, to: r.to_date })),
+        records: rows.map(r => ({
+            record_date: r.record_date, shift: SHIFT_BY_ID[Number(r.shift_type_id)] ?? null,
+            /* หน้าบันทึกประจำวันเคยเก็บ 0 เมื่อยังไม่เลือกการดูแล — ถือเป็นยังไม่ได้เลือก */
+            severity_level_id: r.severity_level_id || null, care_level_id: r.care_level_id || null,
+            updated_at: r.updated_at,
+        })).filter(r => r.shift),
+        levels, care_levels: careLevels,
+    };
+};
 
 /** ตารางของฟอร์มยังไม่ถูกสร้าง (ยังไม่รัน SQL) — หน้าจอยังแสดงส่วนสัญญาณชีพได้ แค่บอกว่ายังบันทึกส่วนอื่นไม่ได้ */
 const missingTable = (e: unknown) => (e as { code?: string })?.code === '42P01';
@@ -102,6 +144,73 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
                        total_score, risk_level, nurse_name
                 FROM nursing_assessments
                 WHERE an = ${an} AND assessment_type = 'fall_risk' AND is_deleted IS NOT TRUE
+                  AND record_datetime >= ${start}::text::timestamp
+                  AND record_datetime < ${start}::text::timestamp + INTERVAL '7 days'
+                ORDER BY record_datetime`;
+        } catch (e) {
+            if (!missingTable(e)) throw e;
+        }
+
+        /* Braden (แผลกดทับ) — ประเมินได้หลายครั้งต่อวัน ใบแสดงรายเวร (ครั้งล่าสุดของเวรนั้น) · คะแนนต่ำ = เสี่ยงสูง */
+        let bradens: Record<string, unknown>[] = [];
+        try {
+            bradens = await nurse`
+                SELECT TO_CHAR(record_datetime, 'YYYY-MM-DD"T"HH24:MI:SS') AS at,
+                       shift, total_score, risk_level, nurse_name
+                FROM nursing_assessments
+                WHERE an = ${an} AND assessment_type = 'braden' AND is_deleted IS NOT TRUE
+                  AND record_datetime >= ${start}::text::timestamp
+                  AND record_datetime < ${start}::text::timestamp + INTERVAL '7 days'
+                ORDER BY record_datetime`;
+        } catch (e) {
+            if (!missingTable(e)) throw e;
+        }
+
+        /* GCS (ระดับความรู้สึกตัว) ประเมินได้หลายครั้งต่อวัน — ใบแสดงตามช่องเวลาเดียวกับสัญญาณชีพ · รูม่านตาอยู่ใน details */
+        let gcs: Record<string, unknown>[] = [];
+        try {
+            gcs = await nurse`
+                SELECT TO_CHAR(record_datetime, 'YYYY-MM-DD"T"HH24:MI:SS') AS at,
+                       total_score, risk_level, nurse_name,
+                       CASE WHEN items->>'eye_opening' ~ '^[0-9]+$' THEN (items->>'eye_opening')::int END AS e,
+                       CASE WHEN items->>'verbal_response' ~ '^[0-9]+$' THEN (items->>'verbal_response')::int END AS v,
+                       CASE WHEN items->>'motor_response' ~ '^[0-9]+$' THEN (items->>'motor_response')::int END AS m,
+                       details->>'pupil_left' AS pupil_left, details->>'pupil_right' AS pupil_right,
+                       details->>'pupil_reaction_left' AS reaction_left, details->>'pupil_reaction_right' AS reaction_right
+                FROM nursing_assessments
+                WHERE an = ${an} AND assessment_type = 'gcs' AND is_deleted IS NOT TRUE
+                  AND record_datetime >= ${start}::text::timestamp
+                  AND record_datetime < ${start}::text::timestamp + INTERVAL '7 days'
+                ORDER BY record_datetime`;
+        } catch (e) {
+            if (!missingTable(e)) throw e;
+        }
+
+        /*
+          การผูกยึด: แต่ละบันทึกมีเวลาเริ่ม/ปลดและสถานะ — ใบแสดงรายเวรว่ายังผูกยึดอยู่ไหม และเวรนั้นมีบันทึกการเฝ้าระวังหรือยัง
+          ดึงย้อนหลังก่อนต้นใบ 14 วันด้วย (ผูกยึดที่เริ่มก่อนสัปดาห์นี้แล้วยังไม่ปลด ต้องขึ้นในใบนี้)
+          การทำแผล: รายวัน — ตำแหน่ง ชนิด สถานะแผล ปวด และนัดทำแผลครั้งถัดไป
+        */
+        let restraints: Record<string, unknown>[] = [];
+        let wounds: Record<string, unknown>[] = [];
+        try {
+            restraints = await nurse`
+                SELECT TO_CHAR(record_datetime, 'YYYY-MM-DD"T"HH24:MI:SS') AS at, shift, nurse_name,
+                       data->>'status' AS status, data->>'start_time' AS start_time, data->>'release_time' AS release_time,
+                       data->>'restraint_type' AS restraint_type,
+                       (data->>'circulation_check') = 'true' AS circulation_check, (data->>'skin_check') = 'true' AS skin_check
+                FROM nursing_record_forms
+                WHERE an = ${an} AND form_type = 'restraint' AND is_deleted IS NOT TRUE
+                  AND record_datetime >= ${start}::text::timestamp - INTERVAL '14 days'
+                  AND record_datetime < ${start}::text::timestamp + INTERVAL '7 days'
+                ORDER BY record_datetime`;
+            wounds = await nurse`
+                SELECT TO_CHAR(record_datetime, 'YYYY-MM-DD"T"HH24:MI:SS') AS at, shift, nurse_name,
+                       data->'wound_location' AS wound_location, data->'wound_type' AS wound_type,
+                       data->>'wound_status' AS wound_status, CASE WHEN data->>'pain_score' ~ '^[0-9]+([.][0-9]+)?$' THEN (data->>'pain_score')::numeric END AS pain_score,
+                       data->>'next_dressing' AS next_dressing
+                FROM nursing_record_forms
+                WHERE an = ${an} AND form_type = 'wound_care' AND is_deleted IS NOT TRUE
                   AND record_datetime >= ${start}::text::timestamp
                   AND record_datetime < ${start}::text::timestamp + INTERVAL '7 days'
                 ORDER BY record_datetime`;
@@ -199,9 +308,17 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
             storageReady = false;
         }
 
+        /* ระดับผู้ป่วยรายเวร (FTE) — อ่านไม่ได้ก็ยังแสดงใบได้ */
+        let fte: Awaited<ReturnType<typeof loadFte>> | null = null;
+        try {
+            fte = await loadFte(an, from);
+        } catch (e) {
+            console.error('Graphic sheet FTE load error:', e);
+        }
+
         return {
             success: true,
-            data: { from, vitals, meds, antibiotics, pains, falls, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady, blood_ready: bloodReady },
+            data: { from, vitals, meds, antibiotics, pains, falls, bradens, gcs, restraints, wounds, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady, blood_ready: bloodReady, fte },
         };
     } catch (error) {
         console.error('Get graphic sheet error:', error);
@@ -332,5 +449,68 @@ export const saveGraphicDaily = async ({ body, set, user }: Context & { user?: u
         console.error('Save graphic daily error:', error);
         set.status = 500;
         return { success: false, message: 'บันทึกไม่สำเร็จ' };
+    }
+};
+
+/**
+ * ฟอร์มปรอท: ลงระดับผู้ป่วย (Level 1–5) และการดูแล (ปกติ/O2/HFNC/Vent) ของหนึ่งเวร — ข้อมูลที่ใช้คิด FTE
+ * เขียนลงตารางเดียวกับหน้าบันทึกประจำวัน · ส่งว่างทั้งคู่ = ยกเลิกรายการของเวรนั้น (ผู้ป่วยไม่อยู่ในเวร / ลงผิด)
+ * ผู้ป่วยต้องลงทะเบียนรับเข้าหอ (admission_list) ครอบคลุมวันนั้น ไม่งั้น FTE ไม่มีที่ให้นับ
+ */
+export const saveGraphicFte = async ({ body, set, user }: Context & { user?: unknown }) => {
+    const b = (body ?? {}) as Record<string, unknown>;
+    const an = String(b.an ?? '').trim();
+    const date = b.record_date;
+    const shiftTypeId = SHIFT_TYPE_ID[String(b.shift)];
+    if (!an || !isDay(date) || !shiftTypeId) {
+        set.status = 400;
+        return { success: false, message: 'ข้อมูลไม่ครบ (AN / วัน / เวร)' };
+    }
+    const idOrNull = (v: unknown) => (v === null || v === undefined || v === '' ? null : Number(v));
+    const severity = idOrNull(b.severity_level_id);
+    const care = idOrNull(b.care_level_id);
+
+    try {
+        /* รับเฉพาะรหัสที่มีจริงในตารางหลัก — ค่าแปลกปลอมจะทำให้สรุป FTE ผิดเงียบ ๆ */
+        if (severity !== null) {
+            const ok = Number.isInteger(severity) && (await nurse`SELECT 1 FROM admission_severity_level WHERE severity_level_id = ${severity}`).length > 0;
+            if (!ok) { set.status = 400; return { success: false, message: 'ระดับผู้ป่วยไม่ถูกต้อง' }; }
+        }
+        if (care !== null) {
+            const ok = Number.isInteger(care) && (await nurse`SELECT 1 FROM admission_shift_care_levels WHERE admission_shift_care_level_id = ${care} AND is_active = 'Y'`).length > 0;
+            if (!ok) { set.status = 400; return { success: false, message: 'ประเภทการดูแลไม่ถูกต้อง' }; }
+        }
+
+        /* การลงทะเบียนที่ครอบวันนั้น (ผู้ป่วยย้ายหอ = มีหลายแถว เลือกแถวที่อยู่ในวันนั้น ล่าสุดก่อน) */
+        const stay = await nurse`
+            SELECT admission_list_id, hn FROM admission_list
+            WHERE an = ${an}
+              AND reg_datetime::date <= ${date}::date
+              AND (discharge_datetime IS NULL OR discharge_datetime::date >= ${date}::date)
+            ORDER BY reg_datetime DESC LIMIT 1`;
+        if (!stay.length) {
+            set.status = 409;
+            return { success: false, message: 'ผู้ป่วยยังไม่ได้ลงทะเบียนรับเข้าหอในวันนี้ (หน้ารับผู้ป่วย) จึงยังลงระดับผู้ป่วยเพื่อคิด FTE ไม่ได้' };
+        }
+        const admissionListId = Number(stay[0].admission_list_id);
+        const actor = await resolveActor(user);
+        const actorUserId = actor?.userId ? Number(actor.userId) : null;
+
+        if (severity === null && care === null) {
+            const n = await softDeleteShiftDailyRecord({
+                admission_list_id: admissionListId, shift_type_id: shiftTypeId, date, actorUserId, reason: 'ล้างจากฟอร์มปรอท',
+            });
+            return { success: true, message: n ? 'ล้างระดับผู้ป่วยของเวรนี้แล้ว' : 'เวรนี้ยังไม่มีข้อมูลให้ล้าง' };
+        }
+        await upsertShiftDailyRecord({
+            admission_list_id: admissionListId, shift_type_id: shiftTypeId, date,
+            careLevelId: care, severityLevelId: severity,
+            hn: stay[0].hn ? String(stay[0].hn) : null, an, actorUserId,
+        });
+        return { success: true, message: 'บันทึกระดับผู้ป่วยแล้ว' };
+    } catch (error) {
+        console.error('Save graphic FTE error:', error);
+        set.status = 500;
+        return { success: false, message: 'บันทึกระดับผู้ป่วยไม่สำเร็จ' };
     }
 };

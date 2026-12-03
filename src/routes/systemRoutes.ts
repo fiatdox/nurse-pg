@@ -2,6 +2,8 @@ import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import { getAiSetting, setAiSetting, getOcrSetting, setOcrSetting } from '../controllers/systemSettingsController';
 import { getStaffOtpSetting, setStaffOtpSetting } from '../controllers/staffOtpSettingController';
+import { getHnReadStats } from '../controllers/rxHnReadStatsController';
+import { getServerMetrics } from '../controllers/serverMetricsController';
 import {
     getMyMenuAccess, getMenuMatrix, saveMenuAccess, resetMenuAccess,
 } from '../controllers/menuAccessController';
@@ -44,6 +46,14 @@ export const systemRoutes = new Elysia({ prefix: '/api/v1/system' })
     .put('/ocr-setting', setOcrSetting, {
         body: t.Object({ engine: t.Union([t.Literal('tesseract'), t.Literal('paddle')]) }),
         detail: { summary: 'เลือกเครื่องมือ OCR: tesseract / paddle (เฉพาะผู้ดูแลระบบ)' },
+    })
+    .get('/server-metrics', getServerMetrics, {
+        query: t.Object({ range: t.Optional(t.String()) }),
+        detail: { summary: 'ทรัพยากรที่ backend ใช้ตามช่วงเวลา: CPU / RAM / คำขอ / OCR (เฉพาะผู้ดูแลระบบ)' },
+    })
+    .get('/hn-read-stats', getHnReadStats, {
+        query: t.Object({ days: t.Optional(t.String()) }),
+        detail: { summary: 'สถิติการอ่าน HN: อ่านไม่ติดตอน server ทำงานหนักหรือเพราะเครื่อง client (เฉพาะผู้ดูแลระบบ)' },
     })
 
     // ---------- MFA: OTP ทาง LINE OA หมอพร้อม ตอนเข้าระบบ ----------
