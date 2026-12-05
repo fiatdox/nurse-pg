@@ -181,3 +181,74 @@ export const setOcrSetting = async ({ body, set, user }: Context & { user: any }
         return { success: false, message: 'Internal Server Error' };
     }
 };
+
+// ---------- วิธีแสดงไฟล์ใบสั่งยาที่มีหลายไฟล์ ----------
+/*
+  tabs  = แถบ "หน้า 1 / หน้า 2" ดูทีละไฟล์ (แบบเดิม)
+  stack = ทุกไฟล์เรียงต่อกันลงมาในช่องเดียว เลื่อนอ่านต่อเนื่องได้ ไม่ต้องกดสลับ
+  มีผลกับตัวดูไฟล์ทุกหน้า (คิวห้องยา · หอผู้ป่วย · ใส่ HN ใบที่ขาด HN)
+*/
+export type RxFileView = 'tabs' | 'stack';
+const RX_FILE_VIEWS: RxFileView[] = ['tabs', 'stack'];
+
+/** อ่านค่าไม่ได้ = แบบแท็บ ซึ่งเป็นแบบเดิมที่ทุกคนคุ้นแล้ว */
+export const rxFileView = async (): Promise<RxFileView> => {
+    const v = await readSetting<{ mode?: string }>('rx_file_view', { mode: 'tabs' });
+    return RX_FILE_VIEWS.includes(v?.mode as RxFileView) ? (v.mode as RxFileView) : 'tabs';
+};
+
+// ผู้ใช้ทุกคนอ่านได้ เพราะตัวดูไฟล์ต้องรู้ว่าจะวางไฟล์แบบไหน
+export const getRxFileViewSetting = async ({ set, user }: Context & { user: any }) => {
+    try {
+        const rows = await nurse`
+            SELECT updated_at, updated_by FROM system_settings WHERE key = 'rx_file_view' LIMIT 1
+        `;
+        const row = rows[0] as Record<string, unknown> | undefined;
+        return {
+            success: true,
+            data: {
+                mode: await rxFileView(),
+                updated_at: row?.updated_at ?? null,
+                updated_by: row?.updated_by ?? null,
+                can_manage: await isAdmin(user),
+            },
+        };
+    } catch (error) {
+        console.error('Get rx file view setting error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};
+
+export const setRxFileViewSetting = async ({ body, set, user }: Context & { user: any }) => {
+    const mode = String((body as { mode?: unknown } | undefined)?.mode ?? '') as RxFileView;
+    if (!RX_FILE_VIEWS.includes(mode)) {
+        set.status = 400;
+        return { success: false, message: 'mode ต้องเป็น tabs หรือ stack' };
+    }
+    if (!(await isAdmin(user))) {
+        set.status = 403;
+        return { success: false, message: 'เฉพาะผู้ดูแลระบบเท่านั้นที่เปลี่ยนค่านี้ได้' };
+    }
+    const username = String((user as { username?: unknown })?.username ?? '');
+    try {
+        const saved = await nurse`
+            INSERT INTO system_settings (key, value, description, updated_at, updated_by)
+            VALUES ('rx_file_view', ${nurse.json({ mode })},
+                    'วิธีแสดงไฟล์ใบสั่งยาที่มีหลายไฟล์ (tabs = แท็บทีละไฟล์ / stack = เรียงต่อกัน)', ${new Date()}, ${username})
+            ON CONFLICT (key) DO UPDATE
+            SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
+            RETURNING updated_at, updated_by
+        `;
+        const row = saved[0] as Record<string, unknown>;
+        return {
+            success: true,
+            message: mode === 'stack' ? 'เปลี่ยนเป็นแบบเรียงต่อกันแล้ว' : 'เปลี่ยนเป็นแบบแท็บแล้ว',
+            data: { mode, updated_at: row.updated_at, updated_by: row.updated_by, can_manage: true },
+        };
+    } catch (error) {
+        console.error('Set rx file view setting error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};

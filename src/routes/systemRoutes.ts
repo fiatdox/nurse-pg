@@ -1,6 +1,8 @@
 import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
-import { getAiSetting, setAiSetting, getOcrSetting, setOcrSetting } from '../controllers/systemSettingsController';
+import {
+    getAiSetting, setAiSetting, getOcrSetting, setOcrSetting, getRxFileViewSetting, setRxFileViewSetting,
+} from '../controllers/systemSettingsController';
 import { getStaffOtpSetting, setStaffOtpSetting } from '../controllers/staffOtpSettingController';
 import { getHnReadStats } from '../controllers/rxHnReadStatsController';
 import { getServerMetrics } from '../controllers/serverMetricsController';
@@ -46,6 +48,14 @@ export const systemRoutes = new Elysia({ prefix: '/api/v1/system' })
     .put('/ocr-setting', setOcrSetting, {
         body: t.Object({ engine: t.Union([t.Literal('tesseract'), t.Literal('paddle')]) }),
         detail: { summary: 'เลือกเครื่องมือ OCR: tesseract / paddle (เฉพาะผู้ดูแลระบบ)' },
+    })
+    // วิธีแสดงไฟล์ใบสั่งยาหลายไฟล์ อ่านได้ทุกคน (ตัวดูไฟล์ต้องรู้) แก้ได้เฉพาะแอดมิน
+    .get('/rx-file-view-setting', getRxFileViewSetting, {
+        detail: { summary: 'วิธีแสดงไฟล์ใบสั่งยาหลายไฟล์ (tabs / stack) และผู้ใช้คนนี้แก้ได้หรือไม่' },
+    })
+    .put('/rx-file-view-setting', setRxFileViewSetting, {
+        body: t.Object({ mode: t.Union([t.Literal('tabs'), t.Literal('stack')]) }),
+        detail: { summary: 'เลือกวิธีแสดงไฟล์ใบสั่งยา: tabs / stack (เฉพาะผู้ดูแลระบบ)' },
     })
     .get('/server-metrics', getServerMetrics, {
         query: t.Object({ range: t.Optional(t.String()) }),
