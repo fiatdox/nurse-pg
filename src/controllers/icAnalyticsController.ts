@@ -2,7 +2,8 @@ import { Context } from 'elysia';
 import { his } from '../db';
 import { RowDataPacket } from 'mysql2';
 import { sanitizeHTML } from '../utils/sanitize';
-import { fiscalRange, cleanDepartment } from './icController';
+import { periodRange, cleanDepartment, type Period } from './icController';
+import { sourceOf } from '../utils/specimen';
 
 /*
   วิเคราะห์เชื้อดื้อยาเชิงลึกสำหรับหน้า /ic/dashboard
@@ -63,8 +64,8 @@ const CACHE_TTL_MS = 10 * 60_000;
 
 const dayNum = (s: string) => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10)) / 86_400_000;
 
-/** ต.ค. = 0 … ก.ย. = 11 */
-const fiscalIdx = (s: string) => (Number(s.slice(5, 7)) + 2) % 12;
+/** วันเดียวกันของปีถัดไป — ใช้วางผลของช่วงเปรียบเทียบ (ปีก่อน) ลงเดือนเดียวกันของช่วงที่เลือก */
+const nextYear = (s: string) => `${Number(s.slice(0, 4)) + 1}${s.slice(4)}`;
 
 /** วันเดียวกันของปีก่อน (29 ก.พ. → 28 ก.พ.) */
 const lastYear = (s: string) => {
@@ -197,7 +198,7 @@ const loadIsolates = async (prevStart: string, start: string, until: string) => 
  * วันนอนรวมรายเดือน (นับคืน: รับเข้าวันนี้ จำหน่ายพรุ่งนี้ = 1 วัน) ตัวหารของอัตราต่อ 1,000 วันนอน
  * รวมตามคู่วันรับ-วันจำหน่ายในฐานก่อน แถวที่ส่งกลับจึงเป็นแค่วันที่กับจำนวน ไม่มีตัวผู้ป่วย
  */
-const loadPatientDays = async (start: string, until: string) => {
+const loadPatientDays = async (start: string, until: string, months: string[]) => {
     const [rows] = await his.execute<RowDataPacket[]>(`
         SELECT DATE_FORMAT(i.regdate, '%Y-%m-%d') AS regdate
               ,DATE_FORMAT(i.dchdate, '%Y-%m-%d') AS dchdate
@@ -209,17 +210,17 @@ const loadPatientDays = async (start: string, until: string) => {
         GROUP BY i.regdate, i.dchdate
     `, [until, start, start]);
 
-    // ขอบของแต่ละเดือนแบบปลายเปิด เดือนปัจจุบันตัดที่คืนของวันสุดท้ายที่นับ
+    // ขอบของแต่ละเดือนแบบปลายเปิด ตัดหัวที่วันเริ่มช่วง (ช่วงกำหนดเองเริ่มกลางเดือนได้) และตัดท้ายที่คืนของวันสุดท้ายที่นับ
+    const startDay = dayNum(start);
     const endExclusive = dayNum(until) + 1;
-    const bounds = Array.from({ length: 12 }, (_, i) => {
-        const y = Number(start.slice(0, 4)) + (i >= 3 ? 1 : 0);
-        const m = ((9 + i) % 12) + 1;
-        const ms = Date.UTC(y, m - 1, 1) / 86_400_000;
+    const bounds = months.map(ym => {
+        const y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7));
+        const ms = Math.max(Date.UTC(y, m - 1, 1) / 86_400_000, startDay);
         const me = Math.min(Date.UTC(y, m, 1) / 86_400_000, endExclusive);
         return [ms, me] as const;
     });
 
-    const days = new Array(12).fill(0) as number[];
+    const days = new Array(months.length).fill(0) as number[];
     for (const r of rows) {
         const s = dayNum(String(r.regdate));
         const e = r.dchdate ? dayNum(String(r.dchdate)) : endExclusive;
@@ -252,20 +253,27 @@ const HOSP_DAY_BUCKETS = [
     { label: '> 60', max: Infinity },
 ];
 
-const buildAnalytics = async (fyRaw: unknown) => {
-    const range = fiscalRange(fyRaw);
+const buildAnalytics = async (range: Period) => {
+    /*
+      ช่วงเปรียบเทียบ: ปีงบ = ปีงบก่อนทั้งปี (เทียบช่วงเดียวกันถึงวันเดียวกันของปีก่อน)
+      กำหนดเอง = วันเดียวกันของปีก่อน (ช่วงยาวไม่เกิน 366 วันจึงไม่ซ้อนกับช่วงที่เลือก)
+    */
     const startYear = Number(range.start.slice(0, 4));
-    const prevStart = `${startYear - 1}-10-01`;
-    const prevEnd = `${startYear}-09-30`;
+    const prevStart = range.custom ? lastYear(range.start) : `${startYear - 1}-10-01`;
+    const prevEnd = range.custom ? lastYear(range.end) : `${startYear}-09-30`;
     const prevSameUntil = lastYear(range.until);
+    const months = range.months;
+    const monthIdx = (s: string) => months.indexOf(s.slice(0, 7));
 
-    const [{ current, prior }, patientDays] = await Promise.all([
+    const [{ current, prior: priorAll }, patientDays] = await Promise.all([
         loadIsolates(prevStart, range.start, range.until),
-        loadPatientDays(range.start, range.until),
+        loadPatientDays(range.start, range.until, months),
     ]);
+    /* ช่วงกำหนดเองสั้นกว่าปี: แถวระหว่างปลายช่วงปีก่อนกับต้นช่วงนี้ไม่ใช่ช่วงเปรียบเทียบ */
+    const prior = priorAll.filter(r => r.confirm <= prevEnd);
 
-    const lastIdx = fiscalIdx(range.until);
-    const isFuture = (i: number) => range.fy === range.current && i > lastIdx;
+    const untilMonth = range.until.slice(0, 7);
+    const isFuture = (i: number) => months[i] > untilMonth;
 
     /*
       เหตุการณ์ = ผู้ป่วยหนึ่งคน ในการนอนครั้งเดียว กับเชื้อและกลุ่มดื้อยาเดียวกัน นับครั้งเดียว (ครั้งแรกที่พบ)
@@ -282,11 +290,9 @@ const buildAnalytics = async (fyRaw: unknown) => {
     const hoEvents = inpatientEvents.filter(e => e.onset === 'ho');
 
     /* รายเดือน */
-    const monthly = Array.from({ length: 12 }, (_, i) => {
-        const y = startYear + (i >= 3 ? 1 : 0);
-        const m = ((9 + i) % 12) + 1;
+    const monthly = months.map((month, i) => {
         return {
-            month: `${y}-${String(m).padStart(2, '0')}`,
+            month,
             future: isFuture(i),
             isolates: 0,
             patients: new Set<string>(),
@@ -300,7 +306,8 @@ const buildAnalytics = async (fyRaw: unknown) => {
         };
     });
     for (const r of current) {
-        const mo = monthly[fiscalIdx(r.confirm)];
+        const mo = monthly[monthIdx(r.confirm)];
+        if (!mo) continue;
         mo.isolates++;
         mo.patients.add(r.hn);
         mo.groups[r.group]++;
@@ -310,9 +317,13 @@ const buildAnalytics = async (fyRaw: unknown) => {
             if (d >= 0) mo.tat.push(d);
         }
     }
-    for (const r of prior) monthly[fiscalIdx(r.confirm)].prior_isolates++;
+    for (const r of prior) {
+        const mo = monthly[monthIdx(nextYear(r.confirm))];
+        if (mo) mo.prior_isolates++;
+    }
     for (const e of inpatientEvents) {
-        const mo = monthly[fiscalIdx(e.confirm)];
+        const mo = monthly[monthIdx(e.confirm)];
+        if (!mo) continue;
         mo.inpatient_events++;
         if (e.onset === 'ho') mo.ho_events++;
     }
@@ -480,12 +491,14 @@ const buildAnalytics = async (fyRaw: unknown) => {
     };
 
     return {
+        custom: range.custom,
         fiscal_year: range.fy,
         current_fiscal_year: range.current,
         start_date: range.start,
         end_date: range.end,
         until_date: range.until,
-        prior: { fiscal_year: range.fy - 1, start_date: prevStart, end_date: prevEnd, same_until: prevSameUntil },
+        /* fiscal_year = null เมื่อช่วงกำหนดเอง (เทียบวันเดียวกันของปีก่อน ไม่ใช่ปีงบ) */
+        prior: { fiscal_year: range.custom ? null : range.fy - 1, start_date: prevStart, end_date: prevEnd, same_until: prevSameUntil },
         definitions: {
             groups: GROUP_KEYS,
             critical_groups: CRITICAL,
@@ -525,24 +538,143 @@ const buildAnalytics = async (fyRaw: unknown) => {
   ผลรวมทั้งปีงบต้องสแกนตารางผลเพาะเชื้อทั้งตาราง (ไม่มีดัชนีที่ ConfirmDate) บนฐาน HIS ที่ใช้งานจริง
   เก็บผลไว้ 10 นาทีต่อปีงบ และให้คำขอที่เข้ามาพร้อมกันรอผลก้อนเดียวกัน ไม่ยิงซ้ำ
 */
-const cache = new Map<number, { at: number; promise: Promise<Awaited<ReturnType<typeof buildAnalytics>>> }>();
+const cache = new Map<string, { at: number; promise: Promise<Awaited<ReturnType<typeof buildAnalytics>>> }>();
 
-const analyticsFor = (fyRaw: unknown) => {
-    const fy = fiscalRange(fyRaw).fy;
-    const hit = cache.get(fy);
+const analyticsFor = (range: Period) => {
+    const key = range.custom ? `${range.start}|${range.until}` : `fy${range.fy}`;
+    const hit = cache.get(key);
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.promise;
-    const promise = buildAnalytics(fy);
-    cache.set(fy, { at: Date.now(), promise });
-    promise.catch(() => cache.delete(fy));
+    /* ช่วงกำหนดเองมีได้หลายแบบ ล้างรายการหมดอายุทิ้งไม่ให้แคชโตไม่หยุด */
+    for (const [k, v] of cache) if (Date.now() - v.at >= CACHE_TTL_MS) cache.delete(k);
+    const promise = buildAnalytics(range);
+    cache.set(key, { at: Date.now(), promise });
+    promise.catch(() => cache.delete(key));
     return promise;
 };
 
 export const getIcAnalytics = async ({ query, set }: Context) => {
+    const range = periodRange(query);
+    if ('error' in range) { set.status = 400; return { success: false, message: range.error }; }
     try {
-        const data = await analyticsFor((query as { fy?: string } | undefined)?.fy);
+        const data = await analyticsFor(range);
         return { success: true, data };
     } catch (error) {
         console.error('Get IC analytics error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};
+
+/* ───────────────────────── เชื้อที่พบตามสิ่งส่งตรวจ ───────────────────────── */
+
+/**
+ * เชื้อทุกตัวที่เพาะขึ้น (แถว Organism ของผลเพาะเชื้อ) แยกตามสิ่งส่งตรวจ ในช่วงที่เลือก
+ *
+ * นับทั้งเชื้อดื้อยาและไม่ดื้อ (ไม่มีวงเล็บกลุ่มดื้อยา = ไวต่อยา/ไม่จัดกลุ่ม) เพื่อเห็นสัดส่วนดื้อยาของแต่ละสิ่งส่งตรวจ
+ * หน่วยคือ "ผลเชื้อ" (isolate) ไม่ใช่คน — คนเดียวเพาะซ้ำหลายครั้งนับหลายครั้ง เหมือนกราฟอื่นในแดชบอร์ด
+ * รวมชื่อสิ่งส่งตรวจที่ต่างกันแค่เลขขวด/วงเล็บ (Blood I/II/III → Blood) และเก็บชื่อเดิมไว้ใน variants
+ * ยอดรวมเท่านั้น ไม่มี HN/ชื่อ
+ */
+const buildSpecimenOrganisms = async (range: Period) => {
+    const [rows] = await his.execute<RowDataPacket[]>(`
+        SELECT a.Specimen                                                                       AS specimen
+              ,TRIM(SUBSTRING_INDEX(a.ResultValue, '(', 1))                                     AS organism
+              ,CASE WHEN a.ResultValue LIKE '%(%)%'
+                    THEN TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(a.ResultValue, '(', -1), ')', 1))
+                    ELSE '' END                                                                 AS resistance
+              ,c.department                                                                     AS department
+              ,COUNT(*)                                                                         AS n
+        FROM t_interface_result_bacteria a
+        LEFT JOIN lab_head b      ON b.lab_order_number = a.Hospital_LabNumber
+        LEFT JOIN kskdepartment c ON c.depcode = b.order_department
+        WHERE a.ResultName LIKE 'or%'
+          AND a.ConfirmDate >= ?
+          AND a.ConfirmDate < DATE_ADD(?, INTERVAL 1 DAY)
+        GROUP BY specimen, organism, resistance, department
+    `, [range.start, range.until]);
+
+    /** ยอดของเชื้อหนึ่งตัวในหน่วยงานที่ส่งตรวจหนึ่งแห่ง (หอผู้ป่วย/คลินิก) */
+    type Unit = { unit: string; total: number; resistant: number; groups: Record<GroupKey, number> };
+    type Org = { organism: string; total: number; resistant: number; groups: Record<GroupKey, number>; units: Map<string, Unit> };
+    const specs = new Map<string, { total: number; resistant: number; critical: number; variants: Set<string>; orgs: Map<string, Org> }>();
+    for (const r of rows) {
+        const raw = sanitizeHTML(String(r.specimen ?? '').trim()) || 'ไม่ระบุ';
+        const src = sourceOf(raw);
+        const organism = sanitizeHTML(String(r.organism ?? '').trim()) || 'ไม่ระบุเชื้อ';
+        const resistance = String(r.resistance ?? '').trim();
+        const unit = sanitizeHTML(cleanDepartment(String(r.department ?? ''))) || 'ไม่ระบุหน่วยงาน';
+        const n = Number(r.n) || 0;
+        if (!specs.has(src)) specs.set(src, { total: 0, resistant: 0, critical: 0, variants: new Set(), orgs: new Map() });
+        const sp = specs.get(src)!;
+        sp.total += n;
+        sp.variants.add(raw);
+        if (!sp.orgs.has(organism)) sp.orgs.set(organism, { organism, total: 0, resistant: 0, groups: emptyGroups(), units: new Map() });
+        const o = sp.orgs.get(organism)!;
+        o.total += n;
+        if (!o.units.has(unit)) o.units.set(unit, { unit, total: 0, resistant: 0, groups: emptyGroups() });
+        const u = o.units.get(unit)!;
+        u.total += n;
+        if (resistance) {
+            const g = groupOf(resistance);
+            o.resistant += n;
+            o.groups[g] += n;
+            u.resistant += n;
+            u.groups[g] += n;
+            sp.resistant += n;
+            if (CRITICAL.includes(g)) sp.critical += n;
+        }
+    }
+    const specimens = [...specs.entries()]
+        .map(([specimen, s]) => ({
+            specimen,
+            total: s.total,
+            resistant: s.resistant,
+            critical: s.critical,
+            variants: [...s.variants].sort(),
+            organism_count: s.orgs.size,
+            organisms: [...s.orgs.values()]
+                .sort((a, b) => b.total - a.total || a.organism.localeCompare(b.organism))
+                /* กลุ่มรายหน่วยงานส่งเฉพาะที่ไม่เป็นศูนย์ — หน่วยงาน × เชื้อมีหลายพันคู่ ส่งศูนย์ครบทุกกลุ่มทำให้ข้อมูลบวมเกือบเท่าตัว */
+                .map(o => ({
+                    ...o,
+                    units: [...o.units.values()]
+                        .sort((a, b) => b.total - a.total)
+                        .map(u => ({ ...u, groups: Object.fromEntries(Object.entries(u.groups).filter(([, n]) => n > 0)) })),
+                })),
+        }))
+        .sort((a, b) => b.total - a.total);
+    return {
+        custom: range.custom,
+        fiscal_year: range.fy,
+        start_date: range.start,
+        end_date: range.end,
+        until_date: range.until,
+        groups: GROUP_KEYS,
+        critical_groups: CRITICAL,
+        total: specimens.reduce((s, x) => s + x.total, 0),
+        resistant: specimens.reduce((s, x) => s + x.resistant, 0),
+        specimens,
+        generated_at: new Date().toISOString(),
+    };
+};
+
+const specCache = new Map<string, { at: number; promise: ReturnType<typeof buildSpecimenOrganisms> }>();
+
+export const getSpecimenOrganisms = async ({ query, set }: Context) => {
+    const range = periodRange(query);
+    if ('error' in range) { set.status = 400; return { success: false, message: range.error }; }
+    const key = range.custom ? `${range.start}|${range.until}` : `fy${range.fy}`;
+    for (const [k, v] of specCache) if (Date.now() - v.at >= CACHE_TTL_MS) specCache.delete(k);
+    let hit = specCache.get(key);
+    if (!hit) {
+        hit = { at: Date.now(), promise: buildSpecimenOrganisms(range) };
+        specCache.set(key, hit);
+        hit.promise.catch(() => specCache.delete(key));
+    }
+    try {
+        return { success: true, data: await hit.promise };
+    } catch (error) {
+        console.error('Get specimen organisms error:', error);
         set.status = 500;
         return { success: false, message: 'Internal Server Error' };
     }

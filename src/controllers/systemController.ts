@@ -23,7 +23,7 @@ export const getWardUnits = async ({ set }: Context) => {
 // ฟังก์ชั่นแสดงรายชื่อหอผู้ป่วย
 export const getWardsV1 = async ({ set }: Context) => {
     try {
-        const rows = await nurse`SELECT ward, ward_name, his_code, is_labor_room, is_active, general, crisis FROM ward WHERE is_active = 'Y' ORDER BY ward_name ASC`;
+        const rows = await nurse`SELECT ward, ward_name, his_code, is_labor_room, is_active, general, crisis, bed FROM ward WHERE is_active = 'Y' ORDER BY ward_name ASC`;
         return {
             success: true,
             // ป้องกันการโจมตีแบบ XSS โดยการลบแท็ก HTML ออกจากชื่อหอผู้ป่วย

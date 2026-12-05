@@ -15,26 +15,38 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
                 d.name AS incdoctor,
                 w.name AS wname,
                 DATEDIFF(CURDATE(), a.regdate) + 1 AS ds,
+                DATE_FORMAT(a.regdate, '%Y-%m-%d') AS regdate,
+                -- *_spec_date = วันเก็บสิ่งส่งตรวจ (วันสั่งตรวจใน lab_head) ใช้ตัดสินว่าพบหลังรับเข้าหรือไม่ ไม่มี = ใช้วันยืนยันผล
                 -- CRE
                 cre_data.ResultValue AS cre,
                 cre_data.ConfirmDate AS cre_date,
                 cre_data.Hospital_LabNumber AS cre_labno,
+                cre_data.Specimen AS cre_specimen,
+                (SELECT DATE_FORMAT(lh.order_date, '%Y-%m-%d') FROM lab_head lh WHERE lh.lab_order_number = cre_data.Hospital_LabNumber LIMIT 1) AS cre_spec_date,
                 -- VRE
                 vre_data.ResultValue AS vre,
                 vre_data.ConfirmDate AS vre_date,
                 vre_data.Hospital_LabNumber AS vre_labno,
+                vre_data.Specimen AS vre_specimen,
+                (SELECT DATE_FORMAT(lh.order_date, '%Y-%m-%d') FROM lab_head lh WHERE lh.lab_order_number = vre_data.Hospital_LabNumber LIMIT 1) AS vre_spec_date,
                 -- MRSA
                 mrsa_data.ResultValue AS mrsa,
                 mrsa_data.ConfirmDate AS mrsa_date,
                 mrsa_data.Hospital_LabNumber AS mrsa_labno,
+                mrsa_data.Specimen AS mrsa_specimen,
+                (SELECT DATE_FORMAT(lh.order_date, '%Y-%m-%d') FROM lab_head lh WHERE lh.lab_order_number = mrsa_data.Hospital_LabNumber LIMIT 1) AS mrsa_spec_date,
                 -- ESCR
                 escr_data.ResultValue AS escr,
                 escr_data.ConfirmDate AS escr_date,
                 escr_data.Hospital_LabNumber AS escr_labno,
+                escr_data.Specimen AS escr_specimen,
+                (SELECT DATE_FORMAT(lh.order_date, '%Y-%m-%d') FROM lab_head lh WHERE lh.lab_order_number = escr_data.Hospital_LabNumber LIMIT 1) AS escr_spec_date,
                 -- MDR
                 mdr_data.ResultValue AS mdr,
                 mdr_data.ConfirmDate AS mdr_date,
-                mdr_data.Hospital_LabNumber AS mdr_labno
+                mdr_data.Hospital_LabNumber AS mdr_labno,
+                mdr_data.Specimen AS mdr_specimen,
+                (SELECT DATE_FORMAT(lh.order_date, '%Y-%m-%d') FROM lab_head lh WHERE lh.lab_order_number = mdr_data.Hospital_LabNumber LIMIT 1) AS mdr_spec_date
             FROM 
                 ipt a
             LEFT JOIN 
@@ -52,6 +64,7 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
                     ResultValue, 
                     ConfirmDate, 
                     Hospital_LabNumber,
+                    Specimen,
                     ROW_NUMBER() OVER (PARTITION BY hn ORDER BY ConfirmDate DESC) AS rn
                 FROM 
                     t_interface_result_bacteria
@@ -66,6 +79,7 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
                     ResultValue, 
                     ConfirmDate, 
                     Hospital_LabNumber,
+                    Specimen,
                     ROW_NUMBER() OVER (PARTITION BY hn ORDER BY ConfirmDate DESC) AS rn
                 FROM 
                     t_interface_result_bacteria
@@ -80,6 +94,7 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
                     ResultValue, 
                     ConfirmDate, 
                     Hospital_LabNumber,
+                    Specimen,
                     ROW_NUMBER() OVER (PARTITION BY hn ORDER BY ConfirmDate DESC) AS rn
                 FROM 
                     t_interface_result_bacteria
@@ -94,6 +109,7 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
                     ResultValue, 
                     ConfirmDate, 
                     Hospital_LabNumber,
+                    Specimen,
                     ROW_NUMBER() OVER (PARTITION BY hn ORDER BY ConfirmDate DESC) AS rn
                 FROM 
                     t_interface_result_bacteria
@@ -108,6 +124,7 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
                     ResultValue, 
                     ConfirmDate, 
                     Hospital_LabNumber,
+                    Specimen,
                     ROW_NUMBER() OVER (PARTITION BY hn ORDER BY ConfirmDate DESC) AS rn
                 FROM 
                     t_interface_result_bacteria
@@ -133,6 +150,7 @@ export const getIpdPatientHistoryDaily = async ({ body, set }: Context) => {
             data: rows.map(row => ({
                 ...row,
                 ptname: sanitizeHTML(row.ptname),
+                ...Object.fromEntries(['cre', 'vre', 'mrsa', 'escr', 'mdr'].map(g => [`${g}_specimen`, sanitizeHTML(row[`${g}_specimen`] ?? null)])),
                 incdoctor: sanitizeHTML(row.incdoctor),
                 wname: sanitizeHTML(row.wname)
             }))
@@ -170,6 +188,9 @@ export const getLabno = async ({ params, set }: Context) => {
 };
 
 // ฟังก์ชันสำหรับดึงข้อมูลการติดตามผู้ป่วยหลังผ่าตัด (Operation Followup)
+/** ช่วงเฝ้าระวังหลังผ่าตัด (วัน) — แผลผ่าตัดติดเชื้อนับเมื่อมาตรวจด้วย T81.4/A49.9 ภายในช่วงนี้หลังผ่าตัด */
+export const SSI_WINDOW_DAYS = 45;
+
 export const operationFollowup = async ({ body, set }: Context) => {
     const { date1, date2 } = body as { date1: string; date2: string };
 
@@ -182,6 +203,14 @@ export const operationFollowup = async ({ body, set }: Context) => {
           เปลี่ยนเป็นหาใบตรวจที่เข้าเงื่อนไขก่อน แล้วค่อยรวมยอดการผ่าตัด
           เฉพาะ HN ที่โผล่ในชุดนั้น (ราว 400 คน) เหลือสแกนรอบเดียว
         */
+        /*
+          การผ่าตัดที่นับ = ครั้งล่าสุด "ก่อนหรือวันเดียวกับ" วันที่มาตรวจ และไม่เกิน 45 วัน แยก OPD / IPD
+
+          ของเดิมเอาการผ่าตัดครั้งแรกในชีวิต (MIN) แล้วกรอง DATEDIFF <= 45 ซึ่งรับค่าติดลบด้วย
+          ผลคือรายชื่อมีคนที่ผ่าตัด "หลัง" วันมาตรวจ (ไม่ใช่แผลผ่าตัดติดเชื้อ) ราว 1 ใน 4
+          และพลาดคนที่เคยผ่าตัดนานแล้วแต่เพิ่งผ่าตัดใหม่ใน 45 วัน
+          ใช้ ROW_NUMBER ต่อใบตรวจ × แผนก ไม่ใช่ MIN ทั้ง HN
+        */
         const sql = `
             WITH visits AS (
                 SELECT a.vn, a.icd10, a.diagtype, b.hn, b.vstdate
@@ -191,19 +220,18 @@ export const operationFollowup = async ({ body, set }: Context) => {
                   AND b.vstdate BETWEEN ? AND ?
             ),
             ops AS (
-                SELECT
-                    o.hn,
-                    o.patient_department AS dept,
-                    MIN(o.operation_date) AS op_date,
-                    -- ใส่ operation_id เป็นตัวตัดสินตอนผ่าตัดหลายรายการวันเดียวกัน
-                    -- ไม่งั้นชื่อที่ได้จะสลับไปมาในแต่ละครั้งที่รัน
-                    SUBSTRING_INDEX(
-                        GROUP_CONCAT(o.operation_name ORDER BY o.operation_date ASC, o.operation_id ASC), ',', 1
-                    ) AS op_name
+                SELECT o.hn, o.patient_department AS dept, o.operation_date, o.operation_name, o.operation_id
                 FROM operation_list o
                 WHERE o.patient_department IN ('OPD', 'IPD')
                   AND o.hn IN (SELECT hn FROM visits)
-                GROUP BY o.hn, o.patient_department
+            ),
+            pick AS (
+                SELECT v.vn, op.dept, op.operation_date AS op_date, op.operation_name AS op_name,
+                       ROW_NUMBER() OVER (PARTITION BY v.vn, op.dept ORDER BY op.operation_date DESC, op.operation_id DESC) AS rn
+                FROM visits v
+                JOIN ops op ON op.hn = v.hn
+                WHERE op.operation_date <= v.vstdate
+                  AND op.operation_date >= DATE_SUB(v.vstdate, INTERVAL ${SSI_WINDOW_DAYS} DAY)
             )
             SELECT
                 CONCAT(c.pname, c.fname, " ", c.lname) AS ptname,
@@ -222,9 +250,10 @@ export const operationFollowup = async ({ body, set }: Context) => {
             FROM visits v
             LEFT JOIN patient c   ON c.hn = v.hn
             LEFT JOIN opdscreen d ON d.vn = v.vn
-            LEFT JOIN ops od      ON od.hn = v.hn AND od.dept = 'OPD'
-            LEFT JOIN ops ip      ON ip.hn = v.hn AND ip.dept = 'IPD'
-            WHERE (DATEDIFF(v.vstdate, od.op_date) <= 45 OR DATEDIFF(v.vstdate, ip.op_date) <= 45)
+            LEFT JOIN pick od     ON od.vn = v.vn AND od.dept = 'OPD' AND od.rn = 1
+            LEFT JOIN pick ip     ON ip.vn = v.vn AND ip.dept = 'IPD' AND ip.rn = 1
+            WHERE od.vn IS NOT NULL OR ip.vn IS NOT NULL
+            ORDER BY v.vstdate DESC, v.vn
         `;
 
         const [rows] = await his.execute<RowDataPacket[]>(sql, [date1, date2]);
@@ -281,18 +310,69 @@ export const fiscalRange = (raw: unknown) => {
     };
 };
 
-/** ข้อมูลปีงบที่ส่งกลับไปพร้อมผล หน้าจอจะได้แสดงช่วงวันที่ตามที่เซิร์ฟเวอร์ใช้จริง */
-const fiscalMeta = (r: ReturnType<typeof fiscalRange>) => ({
+/* ───────────────────────── ช่วงเวลา (ปีงบ หรือ กำหนดเอง) ───────────────────────── */
+
+/** ช่วงกำหนดเองยาวได้ไม่เกินนี้ — การเทียบ "ช่วงเดียวกันของปีก่อน" ต้องไม่ซ้อนกับช่วงที่เลือก */
+export const PERIOD_MAX_DAYS = 366;
+
+const isYmd = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
+const dayCount = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000) + 1;
+
+/** เดือน YYYY-MM ตั้งแต่เดือนของ start ถึงเดือนของ end */
+export const monthsBetween = (start: string, end: string) => {
+    const out: string[] = [];
+    let y = Number(start.slice(0, 4)), m = Number(start.slice(5, 7));
+    const ey = Number(end.slice(0, 4)), em = Number(end.slice(5, 7));
+    while (y < ey || (y === ey && m <= em)) {
+        out.push(`${y}-${String(m).padStart(2, '0')}`);
+        m++; if (m > 12) { m = 1; y++; }
+    }
+    return out;
+};
+
+/**
+ * ช่วงเวลาของแดชบอร์ด IC: ?from=YYYY-MM-DD&to=YYYY-MM-DD (กำหนดเอง) หรือ ?fy=พ.ศ. (ปีงบ)
+ *
+ * กำหนดเอง: ต้องครบทั้งคู่ from ≤ to ยาวไม่เกิน PERIOD_MAX_DAYS วัน และไม่เกินวันนี้ (ตัดที่วันนี้)
+ * ผิดเงื่อนไข = คืน error ให้คอนโทรลเลอร์ตอบ 400 ไม่เงียบไปใช้ปีงบแทน (คนดูจะเข้าใจตัวเลขผิดช่วง)
+ * months = เดือนในช่วง ใช้เป็นแกนของกราฟรายเดือน (ปีงบ = 12 เดือนเสมอ แม้ยังไม่จบปี)
+ */
+export const periodRange = (query: unknown) => {
+    const q = (query ?? {}) as { fy?: string; from?: string; to?: string };
+    if (q.from || q.to) {
+        if (!isYmd(q.from) || !isYmd(q.to)) return { error: 'กรุณาระบุ from และ to ในรูปแบบ YYYY-MM-DD' } as const;
+        if (q.from > q.to) return { error: 'วันที่เริ่มต้นต้องไม่เกินวันที่สิ้นสุด' } as const;
+        if (dayCount(q.from, q.to) > PERIOD_MAX_DAYS) return { error: `เลือกช่วงได้ไม่เกิน ${PERIOD_MAX_DAYS} วัน` } as const;
+        const today = ymd(new Date());
+        if (q.from > today) return { error: 'วันที่เริ่มต้นต้องไม่เกินวันนี้' } as const;
+        const f = fiscalRange(undefined);
+        const until = q.to > today ? today : q.to;
+        return {
+            custom: true as const, fy: f.fy, current: f.current,
+            start: q.from, end: q.to, until,
+            months: monthsBetween(q.from, until),
+        };
+    }
+    const f = fiscalRange(q.fy);
+    return { custom: false as const, ...f, months: monthsBetween(f.start, f.end) };
+};
+export type Period = Exclude<ReturnType<typeof periodRange>, { error: string }>;
+
+/** ข้อมูลช่วงเวลาที่ส่งกลับไปพร้อมผล หน้าจอจะได้แสดงช่วงวันที่ตามที่เซิร์ฟเวอร์ใช้จริง */
+const fiscalMeta = (r: Period) => ({
+    custom: r.custom,
     fiscal_year: r.fy,
     current_fiscal_year: r.current,
     start_date: r.start,
     end_date: r.end,
     until_date: r.until,
+    months: r.months,
 });
 
 // ฟังก์ชันสำหรับดึงข้อมูลสรุปจำนวนผู้ป่วยติดเชื้อดื้อยาแยกตามแผนกในปีงบประมาณที่เลือก
 export const getResultDepInFiscalYear = async ({ query, set }: Context) => {
-    const range = fiscalRange((query as { fy?: string } | undefined)?.fy);
+    const range = periodRange(query);
+    if ('error' in range) { set.status = 400; return { success: false, message: range.error }; }
     try {
         const sql = `
             SELECT 
@@ -339,12 +419,14 @@ export const getResultDepInFiscalYear = async ({ query, set }: Context) => {
 
 // ฟังก์ชันสำหรับดึงข้อมูลสรุปจำนวนผู้ป่วยติดเชื้อดื้อยาในปีงบประมาณปัจจุบัน
 export const getResultInFiscalYear = async ({ query, set }: Context) => {
-    const range = fiscalRange((query as { fy?: string } | undefined)?.fy);
+    const range = periodRange(query);
+    if ('error' in range) { set.status = 400; return { success: false, message: range.error }; }
     try {
         const sql = `
             SELECT
                 x.ResultValue,
                 COUNT(*) AS cc,
+                x.ym,
                 x.fiscal_month_order,
                 x.monthName
             FROM (
@@ -360,7 +442,9 @@ export const getResultInFiscalYear = async ({ query, set }: Context) => {
                             THEN MONTH(COALESCE(b.order_date, a.ConfirmDate)) - 9
                         ELSE MONTH(COALESCE(b.order_date, a.ConfirmDate)) + 3
                     END AS fiscal_month_order,
-                    MONTHNAME(COALESCE(b.order_date, a.ConfirmDate)) AS monthName
+                    MONTHNAME(COALESCE(b.order_date, a.ConfirmDate)) AS monthName,
+                    -- เดือนแบบ YYYY-MM สำหรับช่วงกำหนดเองที่อาจข้ามปี (fiscal_month_order ซ้ำกันได้ถ้าเกิน 12 เดือน)
+                    DATE_FORMAT(COALESCE(b.order_date, a.ConfirmDate), '%Y-%m') AS ym
                 FROM
                     t_interface_result_bacteria a
                 LEFT OUTER JOIN lab_head b ON b.lab_order_number = a.Hospital_LabNumber
@@ -373,9 +457,9 @@ export const getResultInFiscalYear = async ({ query, set }: Context) => {
                     AND a.ConfirmDate < DATE_ADD(?, INTERVAL 1 DAY)
             ) AS x
             GROUP BY
-                x.ResultValue, x.fiscal_month_order, x.monthName
+                x.ResultValue, x.ym, x.fiscal_month_order, x.monthName
             ORDER BY
-                x.fiscal_month_order asc, x.ResultValue;
+                x.ym asc, x.ResultValue;
         `;
 
         const [rows] = await his.execute<RowDataPacket[]>(sql, [range.start, range.until]);
@@ -413,12 +497,29 @@ const todayLocal = (): string => {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
 
-export const getOpdPatientHistoryDaily = async ({ query, set }: Context) => {
-    const date = String((query as { date?: string } | undefined)?.date ?? '') || todayLocal();
+/**
+ * ช่วงวันที่มารับบริการยาวได้ไม่เกินนี้
+ * วัดกับข้อมูลจริง: 7 วัน ≈ 1 วินาที, 31 วัน ≈ 5 วินาที, 92 วัน ≈ 16 วินาที (คิวรีย่อยต่อการมาแต่ละครั้ง)
+ */
+export const OPD_RANGE_MAX_DAYS = 31;
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+export const getOpdPatientHistoryDaily = async ({ query, set }: Context) => {
+    /* ?from=&to= = ช่วงวัน, ?date= = วันเดียว (แบบเดิม), ไม่ส่งเลย = วันนี้ */
+    const q = (query ?? {}) as { date?: string; from?: string; to?: string };
+    const from = String(q.from || q.date || '') || todayLocal();
+    const to = String(q.to || q.from || q.date || '') || from;
+
+    if (!isYmd(from) || !isYmd(to)) {
         set.status = 400;
         return { success: false, message: 'กรุณาระบุวันที่ในรูปแบบ YYYY-MM-DD' };
+    }
+    if (from > to) {
+        set.status = 400;
+        return { success: false, message: 'วันเริ่มต้องไม่อยู่หลังวันสิ้นสุด' };
+    }
+    if (dayCount(from, to) > OPD_RANGE_MAX_DAYS) {
+        set.status = 400;
+        return { success: false, message: `เลือกช่วงได้ไม่เกิน ${OPD_RANGE_MAX_DAYS} วัน` };
     }
 
     try {
@@ -427,7 +528,8 @@ export const getOpdPatientHistoryDaily = async ({ query, set }: Context) => {
                 SELECT 
                     a.vn,
                     a.hn,
-                    a.vstdate,
+                    -- ส่งเป็นสตริงวันล้วน ไม่ให้ mysql2 แปลงเป็น Date แล้วกลายเป็นเวลา UTC ของวันก่อนหน้า
+                    DATE_FORMAT(a.vstdate, '%Y-%m-%d') AS vstdate,
                     CONCAT(b.pname, b.fname, ' ', b.lname) AS ptname,
                     a.main_dep,
                     c.department,
@@ -436,40 +538,63 @@ export const getOpdPatientHistoryDaily = async ({ query, set }: Context) => {
                     hometel,
                     informtel,
                     worktel,
-                    (SELECT t1.ResultValue FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%cre%' LIMIT 1) AS cre,
-                    (SELECT t1.ConfirmDate FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%cre%' LIMIT 1) AS cre_date,
-                    (SELECT t1.Hospital_LabNumber FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%cre%' LIMIT 1) AS labno_cre,
-                    (SELECT t1.ResultValue FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%vre%' LIMIT 1) AS vre,
-                    (SELECT t1.ConfirmDate FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%vre%' LIMIT 1) AS vre_date,
-                    (SELECT t1.Hospital_LabNumber FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%vre%' LIMIT 1) AS labno_vre,
-                    (SELECT t1.ResultValue FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mrsa%' LIMIT 1) AS mrsa,
-                    (SELECT t1.ConfirmDate FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mrsa%' LIMIT 1) AS mrsa_date,
-                    (SELECT t1.Hospital_LabNumber FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mrsa%' LIMIT 1) AS labno_mrsa,
-                    (SELECT t1.ResultValue FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%escr%' LIMIT 1) AS escr,
-                    (SELECT t1.ConfirmDate FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%escr%' LIMIT 1) AS escr_date,
-                    (SELECT t1.Hospital_LabNumber FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%escr%' LIMIT 1) AS labno_escr,
-                    (SELECT t1.ResultValue FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mdr%' LIMIT 1) AS mdr,
-                    (SELECT t1.ConfirmDate FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mdr%' LIMIT 1) AS mdr_date,
-                    (SELECT t1.Hospital_LabNumber FROM t_interface_result_bacteria t1 WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mdr%' LIMIT 1) AS labno_mdr
+                    /*
+                      ผลล่าสุดของแต่ละกลุ่ม: ดึงค่า/วันที่/เลขแล็บ/สิ่งส่งตรวจจากแถวเดียวกันในคิวรีย่อยเดียว
+                      ของเดิมแยกคิวรีย่อยต่อช่อง และ LIMIT 1 โดยไม่เรียง ค่ากับวันที่/เลขแล็บอาจมาจากคนละผล
+                      ต่อด้วยอักขระ US (CHAR(31)) แล้วแยกฝั่ง JS — ไม่มีในข้อความผลแล็บ
+                    */
+                    (SELECT CONCAT_WS(CHAR(31), t1.ResultValue, DATE_FORMAT(t1.ConfirmDate, '%Y-%m-%d %H:%i:%s'), IFNULL(t1.Hospital_LabNumber, ''), IFNULL(t1.Specimen, ''))
+                       FROM t_interface_result_bacteria t1
+                      WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%cre%'
+                      ORDER BY t1.ConfirmDate DESC LIMIT 1) AS cre_row,
+                    (SELECT CONCAT_WS(CHAR(31), t1.ResultValue, DATE_FORMAT(t1.ConfirmDate, '%Y-%m-%d %H:%i:%s'), IFNULL(t1.Hospital_LabNumber, ''), IFNULL(t1.Specimen, ''))
+                       FROM t_interface_result_bacteria t1
+                      WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%vre%'
+                      ORDER BY t1.ConfirmDate DESC LIMIT 1) AS vre_row,
+                    (SELECT CONCAT_WS(CHAR(31), t1.ResultValue, DATE_FORMAT(t1.ConfirmDate, '%Y-%m-%d %H:%i:%s'), IFNULL(t1.Hospital_LabNumber, ''), IFNULL(t1.Specimen, ''))
+                       FROM t_interface_result_bacteria t1
+                      WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mrsa%'
+                      ORDER BY t1.ConfirmDate DESC LIMIT 1) AS mrsa_row,
+                    (SELECT CONCAT_WS(CHAR(31), t1.ResultValue, DATE_FORMAT(t1.ConfirmDate, '%Y-%m-%d %H:%i:%s'), IFNULL(t1.Hospital_LabNumber, ''), IFNULL(t1.Specimen, ''))
+                       FROM t_interface_result_bacteria t1
+                      WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%escr%'
+                      ORDER BY t1.ConfirmDate DESC LIMIT 1) AS escr_row,
+                    (SELECT CONCAT_WS(CHAR(31), t1.ResultValue, DATE_FORMAT(t1.ConfirmDate, '%Y-%m-%d %H:%i:%s'), IFNULL(t1.Hospital_LabNumber, ''), IFNULL(t1.Specimen, ''))
+                       FROM t_interface_result_bacteria t1
+                      WHERE t1.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t1.hn = a.hn AND t1.ResultValue LIKE '%mdr%'
+                      ORDER BY t1.ConfirmDate DESC LIMIT 1) AS mdr_row
                 FROM ovst a  
                 LEFT JOIN patient b ON b.hn = a.hn
                 LEFT JOIN kskdepartment c ON c.depcode = a.main_dep
                 LEFT JOIN spclty d ON d.spclty = a.spclty
                 -- รับวันที่มาเป็นพารามิเตอร์ ไม่ต่อสตริงเข้าไปในคิวรี
-                WHERE a.vstdate = ?
+                WHERE a.vstdate BETWEEN ? AND ?
                 AND a.hn IN (SELECT t.HN FROM t_interface_result_bacteria t WHERE t.ConfirmDate >= DATE_ADD(a.vstdate, INTERVAL -90 DAY) AND t.hn = a.hn)
-                ORDER BY a.vstdate, a.main_dep ASC
             ) AS x 
-            WHERE (x.cre <> '' OR x.vre <> '' OR x.mrsa <> '' OR x.escr <> '' OR x.mdr <> '')
+            WHERE (x.cre_row IS NOT NULL OR x.vre_row IS NOT NULL OR x.mrsa_row IS NOT NULL OR x.escr_row IS NOT NULL OR x.mdr_row IS NOT NULL)
+            -- เรียงที่ชั้นนอก: MySQL ทิ้ง ORDER BY ในตารางย่อย (derived table)
+            ORDER BY x.vstdate DESC, x.main_dep ASC
         `;
 
-        const [rows] = await his.execute<RowDataPacket[]>(sql, [date]);
+        const [rows] = await his.execute<RowDataPacket[]>(sql, [from, to]);
 
         return {
             success: true,
-            date,
-            data: rows.map(row => ({
+            date: from,
+            from,
+            to,
+            data: rows.map(({ cre_row, vre_row, mrsa_row, escr_row, mdr_row, ...row }) => ({
                 ...row,
+                /* แตกผลล่าสุดของแต่ละกลุ่มกลับเป็นชื่อช่องเดิม (cre, cre_date, labno_cre) + สิ่งส่งตรวจ (cre_specimen) */
+                ...Object.fromEntries(([['cre', cre_row], ['vre', vre_row], ['mrsa', mrsa_row], ['escr', escr_row], ['mdr', mdr_row]] as const).flatMap(([g, raw]) => {
+                    const [value, date, labNo, specimen] = raw ? String(raw).split(String.fromCharCode(31)) : [];
+                    return [
+                        [g, value || null],
+                        [`${g}_date`, date || null],
+                        [`labno_${g}`, labNo || null],
+                        [`${g}_specimen`, specimen ? sanitizeHTML(specimen) : null],
+                    ];
+                })),
                 ptname: sanitizeHTML(row.ptname),
                 department: sanitizeHTML(row.department),
                 spcname: sanitizeHTML(row.spcname),
@@ -643,7 +768,8 @@ const LINK_SEP = '|::|';
  * ที่คนอ่านเอาไปใช้ ต้องอยู่ที่เดียวและทดสอบได้ ไม่ใช่กระจายอยู่ในโค้ดหน้าจอ
  */
 export const getMdroSankeyFiscalYear = async ({ query, set }: Context) => {
-    const range = fiscalRange((query as { fy?: string } | undefined)?.fy);
+    const range = periodRange(query);
+    if ('error' in range) { set.status = 400; return { success: false, message: range.error }; }
     try {
         /*
           ResultValue เก็บชื่อเชื้อพร้อมวงเล็บบอกการดื้อยา เช่น "Klebsiella pneumoniae(CRE,ESCR)"

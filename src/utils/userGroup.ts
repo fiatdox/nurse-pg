@@ -12,14 +12,15 @@ import { isAdmin } from '../controllers/systemSettingsController';
  * ย้ำว่านี่คือ "การมองเห็นเมนู" ไม่ใช่การกันข้อมูล การกันจริงอยู่ที่แต่ละ endpoint
  * คนที่รู้ URL ยังเปิดหน้าได้ และนั่นถูกต้องแล้วสำหรับระบบที่คนทำงานแทนกันทั้งวัน
  */
-export type StaffGroup = 'nursing' | 'pharmacy' | 'nutrition' | 'vendor' | 'admin' | 'other';
+export type StaffGroup = 'nursing' | 'pharmacy' | 'nutrition' | 'lab' | 'vendor' | 'admin' | 'other';
 
-export const GROUP_KEYS: StaffGroup[] = ['nursing', 'pharmacy', 'nutrition', 'vendor', 'admin'];
+export const GROUP_KEYS: StaffGroup[] = ['nursing', 'pharmacy', 'nutrition', 'lab', 'vendor', 'admin'];
 
 export const GROUP_LABEL: Record<StaffGroup, string> = {
     nursing: 'กลุ่มงานพยาบาล',
     pharmacy: 'กลุ่มห้องยา',
     nutrition: 'กลุ่มโภชนาการ',
+    lab: 'กลุ่มเทคนิคการแพทย์',
     vendor: 'กลุ่มบริษัททำอาหาร',
     admin: 'กลุ่มแอดมิน',
     other: 'กลุ่มงานอื่น',
@@ -29,6 +30,8 @@ export const GROUP_LABEL: Record<StaffGroup, string> = {
 const EXACT_MAJOR: Record<string, StaffGroup> = {
     'กลุ่มงานเภสัชกรรม': 'pharmacy',
     'กลุ่มงานโภชนศาสตร์': 'nutrition',
+    /* นักเทคนิคการแพทย์ใช้เมนู IC ร่วมกับทีม IC (ผลเพาะเชื้อดื้อยามาจากห้องแล็บ) */
+    'กลุ่มงานเทคนิคการแพทย์ และพยาธิวิทยาคลินิก': 'lab',
     /*
       งานป้องกันการติดเชื้อ (IC) เป็นพยาบาล แต่ชื่อกลุ่มงานไม่ได้ขึ้นต้นด้วย "การพยาบาล"
       จึงต้องระบุตรงตัว ไม่งั้นทีม IC จะไม่เห็นเมนู IC ของตัวเอง

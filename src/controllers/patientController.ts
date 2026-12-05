@@ -5,6 +5,8 @@ import { RowDataPacket } from 'mysql2';
 import { sanitizeHTML } from '../utils/sanitize';
 import { resolveActor } from '../utils/nursingRecord';
 import { wardGroupOf, groupInfo } from '../utils/wardGroup';
+import { loadRecentMdr, MDR_DAYS } from '../utils/mdrRecent';
+import { padHn } from '../utils/hn';
 
 // ฟังก์ชันสำหรับดึงข้อมูลผู้ป่วยตาม ward
 export const getPatientsByWard = async ({ body, set }: Context) => {
@@ -255,14 +257,20 @@ export const getPatientByward = async ({ params, set }: Context) => {
             ORDER BY al.bedno ASC
         `;
 
+        /* ผลเพาะเชื้อดื้อยาใน 90 วันจาก HIS — HIS ไม่ตอบก็ยังส่งรายชื่อ แค่ mdr = null (ยังไม่รู้ ไม่ใช่ "ไม่พบ") */
+        const mdr = await loadRecentMdr(rows.map(r => String(r.hn ?? '')));
+
         return {
             success: true,
+            mdr_days: MDR_DAYS,
+            mdr_checked: mdr !== null,
             data: rows.map(row => ({
                 ...row,
                 patient_name: row.patient_name ? sanitizeHTML(row.patient_name) : null,
                 incharge_doctor: row.incharge_doctor ? sanitizeHTML(row.incharge_doctor) : null,
                 spclty_name: row.spclty_name ? sanitizeHTML(row.spclty_name) : null,
-                admission_type_name: row.admission_type_name ? sanitizeHTML(row.admission_type_name) : null
+                admission_type_name: row.admission_type_name ? sanitizeHTML(row.admission_type_name) : null,
+                mdr: mdr ? (mdr.get(padHn(String(row.hn ?? ''))) ?? []) : null,
             }))
         };
     } catch (error) {
