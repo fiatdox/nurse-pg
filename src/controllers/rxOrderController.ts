@@ -8,7 +8,8 @@ import type { RowDataPacket } from 'mysql2';
 import { resolveActor } from '../utils/nursingRecord';
 import { sanitizeHTML } from '../utils/sanitize';
 import { padHn, HN_LENGTH } from '../utils/hn';
-import { admissionsOf, hisWardCode } from './rxHnReaderController';
+import { eligibilityOf, hisWardCode } from './rxHnReaderController';
+import { rxChemo, isChemoWard } from './rxChemoController';
 import { retentionDays } from './rxRetentionController';
 import { emitRxOrder, type RxStatus } from '../realtime';
 import { isAdmin } from './systemSettingsController';
@@ -82,15 +83,17 @@ type WardCheck =
  */
 const checkPatientInWard = async (hn: string, ward: number): Promise<WardCheck> => {
     if (/^0+$/.test(hn)) return { ok: false, status: 400, message: 'HN ไม่ถูกต้อง' };
-    const wardCode = await hisWardCode(ward);
-    if (!wardCode) {
+    const [wardCode, chemo] = await Promise.all([hisWardCode(ward), rxChemo()]);
+    /* งานเคมีบำบัดไม่ต้องผูกรหัสตึก ผู้ป่วยนอกตรวจจาก visit วันนี้ ผู้ป่วยในตรวจจากการนอนทุกหอ */
+    const chemoWard = isChemoWard(chemo, ward);
+    if (!wardCode && !chemoWard) {
         return { ok: false, status: 400, message: 'ตึกนี้ยังไม่ได้ผูกรหัสตึกกับ HIS ตรวจผู้ป่วยไม่ได้ กรุณาแจ้งผู้ดูแลระบบ' };
     }
-    let adm: Awaited<ReturnType<typeof admissionsOf>>;
+    let adm: Awaited<ReturnType<typeof eligibilityOf>>;
     let name: string | undefined;
     try {
         const [a, [rows]] = await Promise.all([
-            admissionsOf([hn], wardCode),
+            eligibilityOf([hn], ward),
             his.execute<RowDataPacket[]>(
                 `SELECT CONCAT(pname, fname, ' ', lname) AS ptname FROM patient WHERE hn = ? LIMIT 1`, [hn]),
         ]);
@@ -102,6 +105,15 @@ const checkPatientInWard = async (hn: string, ward: number): Promise<WardCheck> 
     }
     const a = adm.get(hn);
     if (a?.in_ward) return { ok: true, verified: true, ptname: name ?? '', an: a.an };
+
+    if (chemoWard) {
+        const why = !a && name === undefined ? `ไม่พบ HN ${hn} ใน HIS`
+            : `HN ${hn} ไม่ได้นอนโรงพยาบาลอยู่ และไม่มีการมารับบริการวันนี้ที่แผนกเคมีบำบัด`;
+        return {
+            ok: false, status: 400,
+            message: `${why} · งานเคมีบำบัดส่งได้เฉพาะผู้ป่วยในที่นอนอยู่ หรือผู้ป่วยนอกที่ลงทะเบียนมาวันนี้ที่แผนกเคมีบำบัด`,
+        };
+    }
 
     const why = !a && name === undefined ? `ไม่พบ HN ${hn} ใน HIS`
         : a?.admission === 'admitted' ? `HN ${hn} นอนอยู่ที่${a.ward_name ? ` ${a.ward_name}` : 'ตึกอื่น'} ไม่ใช่ตึกที่เลือก`
@@ -134,9 +146,8 @@ export const lookupRxPatient = async ({ query, set }: Context) => {
           พิมพ์ผิดหนึ่งหลักแทบทุกครั้งจะไปตรงกับคนไข้จริงคนอื่น (เลข HN เรียงแน่นเกือบเต็ม)
           สิ่งที่บอกได้ว่าผิดคือคนนั้นไม่ได้นอนอยู่ หน้าจอจึงต้องได้สถานะการนอนไปเตือน
         */
-        const wardCode = await hisWardCode(Number(q.ward));
         const [adm, [rows]] = await Promise.all([
-            admissionsOf([hn], wardCode),
+            eligibilityOf([hn], Number(q.ward)),
             his.execute<RowDataPacket[]>(
                 `SELECT hn, CONCAT(pname, fname, ' ', lname) AS ptname FROM patient WHERE hn = ? LIMIT 1`,
                 [hn],
@@ -560,7 +571,10 @@ export const listRxOrders = async ({ query, user, set }: Context & { user?: unkn
                 o.submitted_at ASC
             LIMIT 500
         `;
-        return { success: true, data: await withBeds(rows as Record<string, unknown>[]) };
+        /* ใบจากหองานเคมีบำบัด ห้องยาเห็นป้าย "เคมีบำบัด" (ดูจากหอที่ส่ง ไม่ต้องมีคอลัมน์เพิ่ม) */
+        const chemo = await rxChemo();
+        const data = await withBeds(rows as Record<string, unknown>[]);
+        return { success: true, data: data.map(r => ({ ...r, is_chemo: isChemoWard(chemo, r.ward) })) };
     } catch (error) {
         console.error('List rx orders error:', error);
         set.status = 500;
@@ -656,6 +670,7 @@ export const getRxOrder = async ({ params, user, set }: Context & { user?: unkno
             success: true,
             data: {
                 ...rows[0], files, events, file_retention_days: await retentionDays(),
+                is_chemo: isChemoWard(await rxChemo(), rows[0].ward),
                 allergies: allergy.list,
                 /* true = ถาม HIS ไม่ได้ ต่างจากรายการว่าง (ไม่มีประวัติแพ้) */
                 allergy_error: allergy.error,

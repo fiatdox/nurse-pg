@@ -4,6 +4,7 @@ import {
     getAiSetting, setAiSetting, getOcrSetting, setOcrSetting, getRxFileViewSetting, setRxFileViewSetting,
 } from '../controllers/systemSettingsController';
 import { getStaffOtpSetting, setStaffOtpSetting } from '../controllers/staffOtpSettingController';
+import { getRxChemoSetting, setRxChemoSetting, listHisDepartments } from '../controllers/rxChemoController';
 import { getHnReadStats } from '../controllers/rxHnReadStatsController';
 import { getServerMetrics } from '../controllers/serverMetricsController';
 import {
@@ -56,6 +57,20 @@ export const systemRoutes = new Elysia({ prefix: '/api/v1/system' })
     .put('/rx-file-view-setting', setRxFileViewSetting, {
         body: t.Object({ mode: t.Union([t.Literal('tabs'), t.Literal('stack')]) }),
         detail: { summary: 'เลือกวิธีแสดงไฟล์ใบสั่งยา: tabs / stack (เฉพาะผู้ดูแลระบบ)' },
+    })
+    // งานเคมีบำบัดส่งใบสั่งยา อ่านได้ทุกคน (หน้าส่งใบต้องรู้) แก้ได้เฉพาะแอดมิน
+    .get('/rx-chemo-setting', getRxChemoSetting, {
+        detail: { summary: 'หอที่เป็นงานเคมีบำบัด + แผนก HOSxP ที่ใช้ตรวจผู้ป่วยนอก และผู้ใช้คนนี้แก้ได้หรือไม่' },
+    })
+    .put('/rx-chemo-setting', setRxChemoSetting, {
+        body: t.Object({
+            ward: t.Union([t.Integer({ minimum: 1 }), t.Null()]),
+            depcodes: t.Array(t.String({ maxLength: 10 }), { maxItems: 20 }),
+        }),
+        detail: { summary: 'ตั้งหองานเคมีบำบัดและแผนก HOSxP (ward = null ปิดใช้งาน · เฉพาะผู้ดูแลระบบ)' },
+    })
+    .get('/his-departments', listHisDepartments, {
+        detail: { summary: 'รายชื่อแผนกใน HOSxP (kskdepartment) ให้แอดมินเลือก (เฉพาะผู้ดูแลระบบ · อ่านอย่างเดียว)' },
     })
     .get('/server-metrics', getServerMetrics, {
         query: t.Object({ range: t.Optional(t.String()) }),

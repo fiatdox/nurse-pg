@@ -7,6 +7,7 @@ import { sanitizeHTML } from '../utils/sanitize';
 import { HN_LENGTH, padHn } from '../utils/hn';
 import { paddleRecognize } from '../utils/paddleOcr';
 import { rxOcrEngine, type OcrEngine } from './systemSettingsController';
+import { rxChemo, opdVisitsToday, opdHnsToday } from './rxChemoController';
 import { loadBetween, loadSnap, memInfo, recentCpuPct, recordOcrJob, recordOcrQueue } from '../utils/serverLoad';
 import { clientFields, requestOrigin, writeReadLog, type ReadOutcome } from '../utils/rxHnReadLog';
 
@@ -46,11 +47,12 @@ type Source = 'pdf_text' | 'barcode' | 'ocr';
  *
  * admitted_here = นอนอยู่ที่หอที่กำลังส่งใบนี้ · admitted = นอนอยู่ที่หออื่น
  * discharged = จำหน่ายไปไม่นาน (ยากลับบ้านตามมาทีหลังได้) · none = ไม่ใช่ผู้ป่วยในช่วงนี้
+ * opd_today = ผู้ป่วยนอกที่มารับบริการวันนี้ที่แผนกเคมีบำบัด (มีเฉพาะตอนส่งจากหองานเคมีบำบัด)
  */
-export type Admission = 'admitted_here' | 'admitted' | 'discharged' | 'none';
+export type Admission = 'admitted_here' | 'admitted' | 'discharged' | 'none' | 'opd_today';
 
 const ADMISSION_RANK: Record<Admission, number> = {
-    admitted_here: 0, admitted: 1, discharged: 2, none: 3,
+    admitted_here: 0, opd_today: 0, admitted: 1, discharged: 2, none: 3,
 };
 
 /** ลำดับที่มาของเลข ใช้ตัดสินเฉพาะตอนสถานะการนอนเท่ากัน ไม่เอามาแซงสถานะการนอน */
@@ -264,6 +266,35 @@ export const admissionsOf = async (candidates: string[], wardCode: string | null
     return out;
 };
 
+/**
+ * สิทธิ์ส่งใบสั่งยาจากหอนี้ของแต่ละ HN — กฎเดียวที่ทุกทางใช้ (ส่งใบ · ค้น HN · อ่าน HN จากภาพ · รายชื่อให้เลือก)
+ *
+ * หอทั่วไป: นอนอยู่หอนี้ หรือเพิ่งจำหน่ายจากหอนี้ (admissionsOf)
+ * หองานเคมีบำบัด (ค่าตั้ง rx_chemo): เพิ่มอีกสองทาง
+ *  - นอนโรงพยาบาลอยู่หอไหนก็ได้ งานเคมีบำบัดเป็นคนส่งใบยาเคมีของผู้ป่วยในทุกหอ
+ *  - ผู้ป่วยนอกที่มารับบริการวันนี้ที่แผนกเคมีบำบัดใน HOSxP (ไม่มี AN)
+ * ถ้านอนอยู่ด้วย ข้อมูลการนอนชนะ ใบจะได้ติด AN
+ */
+export const eligibilityOf = async (hns: string[], ward: number) => {
+    if (hns.length === 0) return new Map<string, AdmissionInfo>();
+    const [wardCode, chemo] = await Promise.all([hisWardCode(ward), rxChemo()]);
+    const adm = await admissionsOf(hns, wardCode);
+    if (chemo.ward === null || chemo.ward !== ward) return adm;
+
+    for (const [hn, a] of adm) {
+        if (a.admission === 'admitted') adm.set(hn, { ...a, in_ward: true });
+    }
+    const opd = await opdVisitsToday(hns, chemo.depcodes);
+    for (const [hn, v] of opd) {
+        if (adm.get(hn)?.in_ward) continue;
+        adm.set(hn, {
+            an: null, bedno: null, ward_name: v.department, admission: 'opd_today',
+            discharged_at: null, in_ward: true,
+        });
+    }
+    return adm;
+};
+
 /** ชื่อผู้ป่วย อยู่ในตารางทะเบียน ไม่ได้อยู่ในตารางผู้ป่วยใน จึงต้องถามอีกที่หนึ่ง */
 const namesOf = async (candidates: string[]) => {
     const marks = candidates.map(() => '?').join(', ');
@@ -286,7 +317,7 @@ const namesOf = async (candidates: string[]) => {
  * ซึ่งต้องเลือกจากหลายแถวต่อหนึ่งเลข รวมเป็น JOIN เดียวแล้วจะได้การนอนเก่ามาปนด้วย
  * ทั้งสองคำขอค้นด้วยคอลัมน์ที่มี index และมีเลขไม่เกินแปดตัว
  */
-const verifyAgainstHis = async (candidates: string[], wardCode: string | null) => {
+const verifyAgainstHis = async (candidates: string[], ward: number) => {
     const empty = {
         adm: new Map<string, AdmissionInfo>(),
         names: new Map<string, string>(),
@@ -294,7 +325,7 @@ const verifyAgainstHis = async (candidates: string[], wardCode: string | null) =
     if (candidates.length === 0) return { ...empty, down: false };
     try {
         const [adm, names] = await Promise.all([
-            admissionsOf(candidates, wardCode),
+            eligibilityOf(candidates, ward),
             namesOf(candidates),
         ]);
         return { adm, names, down: false };
@@ -384,7 +415,7 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
     };
 
     const fromGiven = hnCandidatesFrom(given.join(' '));
-    const wardCode = await hisWardCode(Number(b.ward));
+    const ward = Number(b.ward);
 
     /*
       อ่านบริเวณที่ HN มักอยู่ก่อน (แถบล่างสุด + แถบบนสุดของใบ เต็มความกว้าง ต่อกันเป็นภาพเดียว — หน้าจอตัดภาพส่งมาเป็น roi)
@@ -400,7 +431,7 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
     let region: 'roi' | 'full' | null = null;
     const sourceOf = new Map<string, Source>();
     let candidates: string[] = [];
-    let verified = await verifyAgainstHis([], wardCode);
+    let verified = await verifyAgainstHis([], ward);
 
     const settle = async (ocrHns: string[]) => {
         sourceOf.clear();
@@ -410,7 +441,7 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
         // เลขจากบาร์โค้ด/ชั้นข้อความทับของ OCR เสมอ เพราะไม่ได้มาจากการเดารูปตัวอักษร
         for (const hn of fromGiven) sourceOf.set(hn, givenSource);
         candidates = [...sourceOf.keys()].slice(0, MAX_CANDIDATES);
-        verified = await verifyAgainstHis(candidates, wardCode);
+        verified = await verifyAgainstHis(candidates, ward);
     };
 
     /*
@@ -545,21 +576,27 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
  */
 export const listWardPatients = async ({ query, set }: Context) => {
     const ward = Number((query as { ward?: string } | undefined)?.ward);
-    const wardCode = await hisWardCode(ward);
-    if (!wardCode) {
+    const [wardCode, chemo] = await Promise.all([hisWardCode(ward), rxChemo()]);
+    /* หองานเคมีบำบัดไม่จำเป็นต้องผูกรหัสตึก รายชื่อหลักมาจากผู้ป่วยนอกที่มาวันนี้ */
+    const isChemo = chemo.ward !== null && chemo.ward === ward;
+    if (!wardCode && !isChemo) {
         set.status = 400;
         return { success: false, message: 'ตึกนี้ยังไม่ได้ผูกรหัสตึกกับ HIS' };
     }
     try {
-        const [rows] = await his.execute<RowDataPacket[]>(
-            `SELECT DISTINCT hn FROM ipt
-             WHERE ward = ? AND (dchstts IS NULL OR dchdate >= CURDATE() - INTERVAL ? DAY)
-             LIMIT 400`,
-            [wardCode, SUBMIT_DISCHARGE_DAYS],
-        );
-        const hns = rows.map(r => String(r.hn ?? '')).filter(Boolean);
+        const inWard = wardCode
+            ? (await his.execute<RowDataPacket[]>(
+                `SELECT DISTINCT hn FROM ipt
+                 WHERE ward = ? AND (dchstts IS NULL OR dchdate >= CURDATE() - INTERVAL ? DAY)
+                 LIMIT 400`,
+                [wardCode, SUBMIT_DISCHARGE_DAYS],
+            ))[0].map(r => String(r.hn ?? ''))
+            : [];
+        /* งานเคมีบำบัด: ผู้ป่วยนอกที่มารับบริการวันนี้ (ผู้ป่วยในหออื่นพิมพ์ HN เอง รายชื่อทั้งโรงพยาบาลยาวเกินไป) */
+        const opd = isChemo ? await opdHnsToday(chemo.depcodes) : [];
+        const hns = [...new Set([...inWard, ...opd])].filter(Boolean);
         if (hns.length === 0) return { success: true, data: [] };
-        const [adm, names] = await Promise.all([admissionsOf(hns, wardCode), namesOf(hns)]);
+        const [adm, names] = await Promise.all([eligibilityOf(hns, ward), namesOf(hns)]);
         /* เตียงมากับ admissionsOf (iptadm) แล้ว — พยาบาลจำผู้ป่วยตามเตียงได้เร็วกว่าชื่อ */
         const data = hns
             .filter(hn => adm.get(hn)?.in_ward)

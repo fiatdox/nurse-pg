@@ -20,10 +20,25 @@ export const getWardUnits = async ({ set }: Context) => {
     }
 };
 
-// ฟังก์ชั่นแสดงรายชื่อหอผู้ป่วย
-export const getWardsV1 = async ({ set }: Context) => {
+const missingColumn = (e: unknown) => (e as { code?: string })?.code === '42703';
+
+/*
+  รายชื่อหอผู้ป่วย
+  หน่วยงานที่ใช้แค่ส่งใบสั่งยา (ward.rx_only เช่นงานเคมีบำบัด OPD) ไม่มี his_code ใน HIS
+  ส่งให้เฉพาะหน้าที่ขอ ?scope=rx (ส่งใบสั่งยา คิวห้องยา ตั้งค่าเคมีบำบัด) หน้าอื่นเห็นแต่หอผู้ป่วยในเหมือนเดิม
+  ยังไม่รัน sql/2026-12-06_ward_rx_only.sql (ไม่มีคอลัมน์) = ทำงานแบบเดิม
+*/
+export const getWardsV1 = async ({ set, query }: Context) => {
+    const rx = query?.scope === 'rx';
     try {
-        const rows = await nurse`SELECT ward, ward_name, his_code, is_labor_room, is_active, general, crisis, bed FROM ward WHERE is_active = 'Y' ORDER BY ward_name ASC`;
+        const rows = await nurse`
+            SELECT ward, ward_name, his_code, is_labor_room, is_active, general, crisis, bed, rx_only
+            FROM ward WHERE is_active = 'Y' ${rx ? nurse`` : nurse`AND NOT rx_only`}
+            ORDER BY ward_name ASC`
+            .catch(e => {
+                if (!missingColumn(e)) throw e;
+                return nurse`SELECT ward, ward_name, his_code, is_labor_room, is_active, general, crisis, bed FROM ward WHERE is_active = 'Y' ORDER BY ward_name ASC`;
+            });
         return {
             success: true,
             // ป้องกันการโจมตีแบบ XSS โดยการลบแท็ก HTML ออกจากชื่อหอผู้ป่วย

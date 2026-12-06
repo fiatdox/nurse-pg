@@ -32,15 +32,25 @@ export const wardGroupOf = async (hisCode: string): Promise<WardGroup | null> =>
  */
 export const wardUnits = async (hisCodes: string[] | null): Promise<WardGroup[]> => {
     if (hisCodes && hisCodes.length === 0) return [];
-    const pick = hisCodes ? nurse`his_code IN ${nurse(hisCodes)}` : nurse`is_active = 'Y'`;
-    const rows = await nurse`
-        WITH heads AS (
-            SELECT DISTINCT COALESCE(fte_group, ward) AS head FROM ward WHERE ${pick}
-        )
-        SELECT w.ward, w.his_code, w.ward_name, w.bed, w.general, w.crisis, h.head
-        FROM ward w
-        JOIN heads h ON h.head = COALESCE(w.fte_group, w.ward)
-        ORDER BY h.head, (w.ward = h.head) DESC, w.ward`;
+    /* หน่วยที่ใช้แค่ส่งใบสั่งยา (rx_only เช่นงานเคมีบำบัด OPD) ไม่ใช่หอที่มีทีมพยาบาลเวร ไม่นับเป็นหน่วย */
+    const query = (skipRxOnly: boolean) => {
+        const pick = hisCodes
+            ? nurse`his_code IN ${nurse(hisCodes)}`
+            : skipRxOnly ? nurse`is_active = 'Y' AND NOT rx_only` : nurse`is_active = 'Y'`;
+        return nurse`
+            WITH heads AS (
+                SELECT DISTINCT COALESCE(fte_group, ward) AS head FROM ward WHERE ${pick}
+            )
+            SELECT w.ward, w.his_code, w.ward_name, w.bed, w.general, w.crisis, h.head
+            FROM ward w
+            JOIN heads h ON h.head = COALESCE(w.fte_group, w.ward)
+            ORDER BY h.head, (w.ward = h.head) DESC, w.ward`;
+    };
+    /* ยังไม่รัน sql/2026-12-06_ward_rx_only.sql = ไม่มีคอลัมน์ ใช้แบบเดิม */
+    const rows = await query(!hisCodes).catch(e => {
+        if ((e as { code?: string })?.code !== '42703' || hisCodes) throw e;
+        return query(false);
+    });
 
     const byHead = new Map<number, typeof rows>();
     for (const r of rows) {
