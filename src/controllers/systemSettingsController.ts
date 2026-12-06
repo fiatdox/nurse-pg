@@ -252,3 +252,93 @@ export const setRxFileViewSetting = async ({ body, set, user }: Context & { user
         return { success: false, message: 'Internal Server Error' };
     }
 };
+
+// ---------- ตำแหน่งตรา "สแกน" บนไฟล์ใบสั่งยา ----------
+/*
+  เก็บเป็นมิลลิเมตรบนกระดาษ A4 (กว้าง 210 มม.) ให้แอดมินนึกภาพออก
+  หน้าส่งใบสั่งยาอ่านค่านี้แล้วประทับตราลงไฟล์ตอนส่ง ตัวดูไฟล์ใช้ค่าเดียวกันวาดตราให้ใบเก่าที่ยังไม่มีตรา
+  เปลี่ยนค่าแล้วมีผลกับใบที่ส่งหลังจากนี้ ใบที่ส่งไปแล้วมีตราฝังในไฟล์ตามตำแหน่งเดิม
+*/
+export interface RxStampPos { left_mm: number; top_mm: number; size_mm: number }
+const RX_STAMP_DEFAULT: RxStampPos = { left_mm: 10.9, top_mm: 4.2, size_mm: 6.7 };
+const RX_STAMP_LIMITS: Record<keyof RxStampPos, [number, number]> = {
+    left_mm: [0, 180],
+    top_mm: [0, 260],
+    size_mm: [4, 20],
+};
+
+/** ค่าเสีย/นอกช่วง ใช้ค่าเริ่มต้นของช่องนั้น ปัดทศนิยม 1 ตำแหน่ง */
+const cleanStampPos = (v: Partial<Record<keyof RxStampPos, unknown>> | null | undefined): RxStampPos => {
+    const out = { ...RX_STAMP_DEFAULT };
+    for (const k of Object.keys(RX_STAMP_LIMITS) as (keyof RxStampPos)[]) {
+        const n = Number(v?.[k]);
+        const [min, max] = RX_STAMP_LIMITS[k];
+        if (Number.isFinite(n) && n >= min && n <= max) out[k] = Math.round(n * 10) / 10;
+    }
+    return out;
+};
+
+export const rxStampPos = async (): Promise<RxStampPos> =>
+    cleanStampPos(await readSetting<Partial<RxStampPos> | null>('rx_stamp', null));
+
+// ทุกคนอ่านได้ เพราะหน้าส่งใบและตัวดูไฟล์ต้องรู้ว่าจะวางตราตรงไหน
+export const getRxStampSetting = async ({ set, user }: Context & { user: any }) => {
+    try {
+        const rows = await nurse`
+            SELECT updated_at, updated_by FROM system_settings WHERE key = 'rx_stamp' LIMIT 1
+        `;
+        const row = rows[0] as Record<string, unknown> | undefined;
+        return {
+            success: true,
+            data: {
+                ...(await rxStampPos()),
+                defaults: RX_STAMP_DEFAULT,
+                updated_at: row?.updated_at ?? null,
+                updated_by: row?.updated_by ?? null,
+                can_manage: await isAdmin(user),
+            },
+        };
+    } catch (error) {
+        console.error('Get rx stamp setting error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};
+
+export const setRxStampSetting = async ({ body, set, user }: Context & { user: any }) => {
+    const b = (body ?? {}) as Record<string, unknown>;
+    for (const k of Object.keys(RX_STAMP_LIMITS) as (keyof RxStampPos)[]) {
+        const n = Number(b[k]);
+        const [min, max] = RX_STAMP_LIMITS[k];
+        if (!Number.isFinite(n) || n < min || n > max) {
+            set.status = 400;
+            return { success: false, message: `${k} ต้องอยู่ระหว่าง ${min}–${max} มม.` };
+        }
+    }
+    if (!(await isAdmin(user))) {
+        set.status = 403;
+        return { success: false, message: 'เฉพาะผู้ดูแลระบบเท่านั้นที่เปลี่ยนค่านี้ได้' };
+    }
+    const pos = cleanStampPos(b);
+    const username = String((user as { username?: unknown })?.username ?? '');
+    try {
+        const saved = await nurse`
+            INSERT INTO system_settings (key, value, description, updated_at, updated_by)
+            VALUES ('rx_stamp', ${nurse.json({ ...pos })},
+                    'ตำแหน่งตรา "สแกน" บนไฟล์ใบสั่งยา (มม. บน A4: left_mm / top_mm / size_mm)', ${new Date()}, ${username})
+            ON CONFLICT (key) DO UPDATE
+            SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
+            RETURNING updated_at, updated_by
+        `;
+        const row = saved[0] as Record<string, unknown>;
+        return {
+            success: true,
+            message: 'บันทึกตำแหน่งตราแล้ว มีผลกับใบที่ส่งหลังจากนี้',
+            data: { ...pos, defaults: RX_STAMP_DEFAULT, updated_at: row.updated_at, updated_by: row.updated_by, can_manage: true },
+        };
+    } catch (error) {
+        console.error('Set rx stamp setting error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};

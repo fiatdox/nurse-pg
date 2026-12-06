@@ -1,7 +1,7 @@
 import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import {
-    getAiSetting, setAiSetting, getOcrSetting, setOcrSetting, getRxFileViewSetting, setRxFileViewSetting,
+    getAiSetting, setAiSetting, getOcrSetting, setOcrSetting, getRxFileViewSetting, setRxFileViewSetting, getRxStampSetting, setRxStampSetting,
 } from '../controllers/systemSettingsController';
 import { getStaffOtpSetting, setStaffOtpSetting } from '../controllers/staffOtpSettingController';
 import { getRxChemoSetting, setRxChemoSetting, listHisDepartments } from '../controllers/rxChemoController';
@@ -57,6 +57,18 @@ export const systemRoutes = new Elysia({ prefix: '/api/v1/system' })
     .put('/rx-file-view-setting', setRxFileViewSetting, {
         body: t.Object({ mode: t.Union([t.Literal('tabs'), t.Literal('stack')]) }),
         detail: { summary: 'เลือกวิธีแสดงไฟล์ใบสั่งยา: tabs / stack (เฉพาะผู้ดูแลระบบ)' },
+    })
+    // ตำแหน่งตรา "สแกน" อ่านได้ทุกคน (หน้าส่งใบ/ตัวดูไฟล์ต้องรู้) แก้ได้เฉพาะแอดมิน
+    .get('/rx-stamp-setting', getRxStampSetting, {
+        detail: { summary: 'ตำแหน่งตรา "สแกน" บนไฟล์ใบสั่งยา (มม. บน A4) และผู้ใช้คนนี้แก้ได้หรือไม่' },
+    })
+    .put('/rx-stamp-setting', setRxStampSetting, {
+        body: t.Object({
+            left_mm: t.Number({ minimum: 0, maximum: 180 }),
+            top_mm: t.Number({ minimum: 0, maximum: 260 }),
+            size_mm: t.Number({ minimum: 4, maximum: 20 }),
+        }),
+        detail: { summary: 'ตั้งตำแหน่งและขนาดตรา "สแกน" (มม. บน A4 · เฉพาะผู้ดูแลระบบ)' },
     })
     // งานเคมีบำบัดส่งใบสั่งยา อ่านได้ทุกคน (หน้าส่งใบต้องรู้) แก้ได้เฉพาะแอดมิน
     .get('/rx-chemo-setting', getRxChemoSetting, {
