@@ -28,6 +28,9 @@ import {
     deleteFoodTypePrice
 } from '../controllers/foodPriceController';
 import { getFoodPaymentSummary, getFoodPivotData } from '../controllers/foodPaymentController';
+import { getMalnutritionReport } from '../controllers/malnutritionReportController';
+import { getOpdVisits, getOpdPrefill, listOpdRecords, createOpdRecord, updateOpdRecord, deleteOpdRecord, getOpdRecordByVn } from '../controllers/nutritionOpdController';
+import { getNafSummary, getNafByAN, createNaf, updateNaf, deleteNaf, getNafHisVitals } from '../controllers/nafController';
 
 export const nutritionRoutes = new Elysia({ prefix: '/api/v1/nutrition' })
     .use(authMiddleware)
@@ -124,6 +127,64 @@ export const nutritionRoutes = new Elysia({ prefix: '/api/v1/nutrition' })
             undo: t.Optional(t.Boolean())
         }),
         detail: { summary: 'งานโภชนาการรับรายการอาหารรายหอผู้ป่วยต่อมื้อ (undo = ถอนการรับ)' }
+    })
+    /* แบบประเมินภาวะโภชนาการ NAF — 3 ครั้งต่อ AN · คะแนนคิดที่ server */
+    .post('/naf/summary', getNafSummary, {
+        body: t.Object({ ans: t.Array(t.String(), { maxItems: 500 }) }),
+        detail: { summary: 'สรุปการประเมิน NAF ของรายชื่อ AN (ครั้งที่ คะแนน ระดับ A/B/C) สำหรับหน้าทะเบียน' }
+    })
+    .get('/naf-his-vitals/:an', getNafHisVitals, {
+        detail: { summary: 'น้ำหนัก ส่วนสูง BMI ล่าสุดจาก HIS (opdscreen ของ visit ที่ผูกกับ AN) สำหรับเติมฟอร์ม NAF' }
+    })
+    .get('/naf/:an', getNafByAN, {
+        detail: { summary: 'แบบประเมิน NAF ทั้งหมดของ AN (ไม่เกิน 3 ครั้ง)' }
+    })
+    .post('/naf', createNaf, {
+        body: t.Record(t.String(), t.Unknown()),
+        detail: { summary: 'บันทึกการประเมิน NAF ครั้งถัดไปของ AN (server เลือกครั้งที่ให้ ครบ 3 ครั้งแล้ว = 409)' }
+    })
+    .put('/naf/:id', updateNaf, {
+        body: t.Record(t.String(), t.Unknown()),
+        detail: { summary: 'แก้ไขการประเมิน NAF (คิดคะแนนใหม่ที่ server)' }
+    })
+    .delete('/naf/:id', deleteNaf, {
+        body: t.Object({ reason: t.String({ minLength: 1, maxLength: 500 }) }),
+        detail: { summary: 'ลบการประเมิน NAF (ทำเครื่องหมาย พร้อมเหตุผล)' }
+    })
+    /* แบบบันทึก OPD งานโภชนาการ — 1 ใบต่อ visit · ข้อมูลตั้งต้นจาก HIS */
+    .get('/opd/visits', getOpdVisits, {
+        query: t.Object({ hn: t.String({ maxLength: 20 }), date: t.String() }),
+        detail: { summary: 'visit ของ HN ในวันที่เลือก (จาก HIS) พร้อมบอกว่า visit ไหนบันทึกแล้ว' }
+    })
+    .get('/opd/prefill/:vn', getOpdPrefill, {
+        detail: { summary: 'ข้อมูลตั้งต้นจาก HIS ของ visit: ชื่อ อายุ นน. ส่วนสูง BMI BP ชีพจร Dx คลินิก ค่าแลปล่าสุด 180 วัน โรคประจำตัวจาก ICD-10 2 ปี' }
+    })
+    .get('/opd/records', listOpdRecords, {
+        query: t.Object({ from: t.String(), to: t.String() }),
+        detail: { summary: 'บันทึก OPD งานโภชนาการตามช่วงวันที่มารับบริการ (ไม่เกิน 366 วัน)' }
+    })
+    .get('/opd/records/by-vn/:vn', getOpdRecordByVn, {
+        detail: { summary: 'บันทึก OPD งานโภชนาการของ visit (ถ้ามี)' }
+    })
+    .post('/opd/records', createOpdRecord, {
+        body: t.Record(t.String(), t.Unknown()),
+        detail: { summary: 'บันทึก OPD งานโภชนาการ (1 ใบต่อ visit ซ้ำ = 409)' }
+    })
+    .put('/opd/records/:id', updateOpdRecord, {
+        body: t.Record(t.String(), t.Unknown()),
+        detail: { summary: 'แก้ไขบันทึก OPD งานโภชนาการ' }
+    })
+    .delete('/opd/records/:id', deleteOpdRecord, {
+        body: t.Object({ reason: t.String({ minLength: 1, maxLength: 500 }) }),
+        detail: { summary: 'ลบบันทึก OPD งานโภชนาการ (ทำเครื่องหมาย พร้อมเหตุผล)' }
+    })
+    .post('/malnutrition-report', getMalnutritionReport, {
+        body: t.Object({
+            date1: t.String(),
+            date2: t.String(),
+            basis: t.Optional(t.Union([t.Literal('dch'), t.Literal('reg')]))
+        }),
+        detail: { summary: 'รายงานการคัดกรองและประเมินโภชนาการ: ผู้ป่วยในที่มีรหัส ICD-10 E40–E46 ใน HIS (basis dch = จำหน่ายในช่วง, reg = รับไว้ในช่วง ไม่เกิน 366 วัน) พร้อมผลคัดกรองแรกรับของพยาบาล แยกตามหอผู้ป่วยได้' }
     })
     .get('/food-items', listFoodItems, {
         detail: { summary: 'ทะเบียนเมนูอาหารทั้งหมด รวมที่ปิดใช้งานแล้ว พร้อมยอดการสั่ง' }

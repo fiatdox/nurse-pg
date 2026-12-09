@@ -1,5 +1,6 @@
 import type { Context } from 'elysia';
 import { nurse } from '../db';
+import { pewsColumnsReady } from '../utils/pews';
 import { resolveActor } from '../utils/nursingRecord';
 import { upsertShiftDailyRecord, softDeleteShiftDailyRecord } from '../utils/shiftDailyRecord';
 
@@ -90,12 +91,15 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
     const start = `${from} 00:00:00`;
 
     try {
+        /* PEWS/CRT มีเมื่อรัน sql/2026-12-09_vital_pews.sql แล้ว — ยังไม่รันก็เปิดใบได้ตามเดิม */
+        const pews = await pewsColumnsReady();
         /* หนึ่งใบ = 7 วัน · ช่วงเวลาเหตุการณ์ ไม่ใช่เวลาที่กดบันทึก */
         const vitals = await nurse`
             SELECT TO_CHAR(record_datetime, 'YYYY-MM-DD"T"HH24:MI:SS') AS at,
                    vital_t::float8 AS t, vital_p AS p, vital_r AS r, vital_bp_s AS bp_s, vital_bp_d AS bp_d,
                    vital_o2sat AS spo2, o2_therapy, o2_device, o2_flow::float8 AS o2_flow,
                    pain_score, news2_score
+                   ${pews ? nurse`, crt_sec::float8 AS crt, pews_resp, pews_cvs, pews_behavior, pews_score` : nurse``}
             FROM nursing_vital_records
             WHERE an = ${an} AND is_deleted IS NOT TRUE
               AND record_datetime >= ${start}::text::timestamp
@@ -318,7 +322,7 @@ export const getGraphicSheet = async ({ params, query, set }: Context) => {
 
         return {
             success: true,
-            data: { from, vitals, meds, antibiotics, pains, falls, bradens, gcs, restraints, wounds, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady, blood_ready: bloodReady, fte },
+            data: { from, pews_ready: pews, vitals, meds, antibiotics, pains, falls, bradens, gcs, restraints, wounds, monitor, shifts, daily, op_dates: opDates, storage_ready: storageReady, blood_ready: bloodReady, fte },
         };
     } catch (error) {
         console.error('Get graphic sheet error:', error);

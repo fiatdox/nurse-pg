@@ -8,6 +8,7 @@ import {
     getPatientByward,
     getDischargedPatientByWard,
     registerPatient,
+    getBodyMeasure,
     updatePatient,
     upsertAdmissionShiftDailyRecord,
     deleteAdmissionShiftDailyRecord,
@@ -67,8 +68,15 @@ export const patientRoutes = new Elysia({ prefix: '/api/v1/patients' })
             admission_type_id: nullableNumber,
             status: t.Optional(t.Union([t.Number(), t.String()])),
             admission_change_shift_type_id: nullableNumber,
-            incharge_doctor: nullableString
+            incharge_doctor: nullableString,
+            /* น้ำหนัก/ส่วนสูงแรกรับ ให้งานโภชนาการใช้ต่อ (เก็บเมื่อรัน sql/2026-12-09_admission_body_measure.sql แล้ว) */
+            weight_kg: nullableNumber,
+            height_cm: nullableNumber,
+            body_measure_source: nullableString
         })
+    })
+    .get('/body-measure/:an', getBodyMeasure, {
+        detail: { summary: 'น้ำหนัก/ส่วนสูงของ AN: ที่ลงตอนรับเข้าหอก่อนหน้า และจากซักประวัติใน HIS (ใช้เติมหน้าลงทะเบียน) · ?id=admission_list_id ส่งค่าของแถวนั้นมาด้วย (หน้าแก้ไข)' }
     })
     .put('/update-patient', updatePatient, {
         body: t.Object({
@@ -83,7 +91,10 @@ export const patientRoutes = new Elysia({ prefix: '/api/v1/patients' })
             admission_type_id: nullableNumber,
             status: t.Optional(t.Union([t.Number(), t.String()])),
             admission_change_shift_type_id: nullableNumber,
-            incharge_doctor: nullableString
+            incharge_doctor: nullableString,
+            weight_kg: nullableNumber,
+            height_cm: nullableNumber,
+            body_measure_source: nullableString
         })
     })
 

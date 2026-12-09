@@ -4,6 +4,7 @@ import type { RowDataPacket } from 'mysql2';
 import { sanitizeHTML } from '../utils/sanitize';
 import { toLocalDate, shiftOfTime, resolveActor } from '../utils/nursingRecord';
 import { calcNews2, ageGroupOf, ageYearsFrom, NEWS2_MIN_AGE, type Avpu } from '../utils/news2';
+import { applyPews, pewsBandOf, pewsColumnsReady } from '../utils/pews';
 
 /**
  * คอลัมน์ที่รับจาก client
@@ -56,7 +57,8 @@ const RANGES: Record<string, [number, number, boolean]> = {
     // [min, max, ต้องเป็นจำนวนเต็ม]
     vital_t: [30, 45, false],
     vital_p: [20, 300, true],
-    vital_r: [5, 60, true],
+    // ทารกหายใจเกิน 60 ได้ — ถ้ายังไม่รัน sql/2026-12-09_vital_pews.sql applyPews จำกัดที่ 60 ตาม CHECK เดิม
+    vital_r: [5, 120, true],
     vital_bp_s: [50, 300, true],
     vital_bp_d: [20, 200, true],
     vital_o2sat: [0, 100, true],
@@ -160,6 +162,10 @@ export const getVitalRecordsByAN = async ({ params, query, set }: Context) => {
                 // แต่คนละเหตุผล และ HIS มีผู้ป่วยที่ไม่มีวันเกิดอยู่จำนวนมาก
                 age_known: ageYears !== null,
                 news2_applicable: ageYears !== null && ageYears >= NEWS2_MIN_AGE,
+                // ช่วงอายุตามฟอร์มปรอทเด็ก (null = ผู้ใหญ่หรือไม่รู้อายุ)
+                pews_band: pewsBandOf(ageYears),
+                // รัน sql/2026-12-09_vital_pews.sql แล้วหรือยัง — ยังไม่รัน หน้าจอไม่แสดงช่อง PEWS
+                pews_ready: await pewsColumnsReady(),
             },
         };
     } catch (error) {
@@ -238,8 +244,7 @@ const validateVital = (payload: Record<string, unknown>, an: string, enteredAt: 
 };
 
 /** NEWS2 ใช้กับผู้ใหญ่เท่านั้น เด็กต้องใช้ PEWS ซึ่งเกณฑ์คนละชุด — เติมคอลัมน์ news2_* / อายุ ลงใน values */
-const applyNews2 = async (an: string, values: Record<string, unknown>, onOxygen: boolean, sbp: number | null) => {
-    const ageYears = await fetchAgeYears(an);
+const applyNews2 = (ageYears: number | null, values: Record<string, unknown>, onOxygen: boolean, sbp: number | null) => {
     const news2Scale = Number(values.news2_scale) === 2 ? 2 : 1;
     const news2 =
         ageYears !== null && ageYears >= NEWS2_MIN_AGE
@@ -347,7 +352,13 @@ export const saveVitalRecord = async ({ body, set, user }: Context & { user: any
         };
     }
 
-    const news2 = await applyNews2(an, values, onOxygen, sbp);
+    const ageYears = await fetchAgeYears(an);
+    const pewsErr = await applyPews(payload, values, ageYears);
+    if (pewsErr) {
+        set.status = 400;
+        return { success: false, message: pewsErr };
+    }
+    const news2 = applyNews2(ageYears, values, onOxygen, sbp);
 
     values.nurse_name = actor.fullname;
     values.staff_id = actor.userId;
@@ -479,7 +490,13 @@ export const updateVitalRecord = async ({ params, body, set, user }: Context & {
             };
         }
 
-        const news2 = await applyNews2(an, values, onOxygen, sbp);
+        const ageYears = await fetchAgeYears(an);
+        const pewsErr = await applyPews(payload, values, ageYears);
+        if (pewsErr) {
+            set.status = 400;
+            return { success: false, message: pewsErr };
+        }
+        const news2 = applyNews2(ageYears, values, onOxygen, sbp);
         values.record_datetime = recordDatetime;
         values.shift = shiftOfTime(recordDatetime);
         values.late_entry_reason = reason || null;

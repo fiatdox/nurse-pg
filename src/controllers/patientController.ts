@@ -1,5 +1,6 @@
 import { upsertShiftDailyRecord, softDeleteShiftDailyRecord } from '../utils/shiftDailyRecord';
 import { Context } from 'elysia';
+import { bodyColumnsReady, parseBodyInput, registerBodyOf, rowBodyOf, hisBodyOf } from '../utils/bodyMeasure';
 import { his, nurse } from '../db';
 import { RowDataPacket } from 'mysql2';
 import { sanitizeHTML } from '../utils/sanitize';
@@ -349,7 +350,16 @@ export const registerPatient = async ({ body, set }: Context) => {
         status,
         admission_change_shift_type_id,
         incharge_doctor,
+        weight_kg,
+        height_cm,
+        body_measure_source,
     } = body as any;
+
+    /* น้ำหนัก/ส่วนสูงแรกรับ (ไม่บังคับ) ให้งานโภชนาการใช้ต่อ */
+    const bodyIn = parseBodyInput(weight_kg, height_cm, body_measure_source);
+    if ('error' in bodyIn) { set.status = 400; return { success: false, message: bodyIn.error }; }
+    const { w, h, src } = bodyIn;
+    const saveBody = (w !== null || h !== null) && await bodyColumnsReady();
 
     try {
         // --- ตรวจสอบว่า AN มีอยู่จริงในฐานข้อมูล HIS (MySQL) ---
@@ -396,6 +406,14 @@ export const registerPatient = async ({ body, set }: Context) => {
             if (inserted.length === 0) {
                 throw new Error('Failed to retrieve patient details after registration.');
             }
+            if (saveBody) {
+                const withBody = await sql`
+                    UPDATE admission_list
+                    SET weight_kg = ${w}, height_cm = ${h}, body_measure_source = ${src}
+                    WHERE admission_list_id = ${inserted[0].admission_list_id}
+                    RETURNING *`;
+                return withBody[0];
+            }
             return inserted[0];
         });
 
@@ -435,7 +453,16 @@ export const updatePatient = async ({ body, set }: Context) => {
         status,
         admission_change_shift_type_id,
         incharge_doctor,
+        weight_kg,
+        height_cm,
+        body_measure_source,
     } = body as any;
+
+    /* น้ำหนัก/ส่วนสูง: แก้เฉพาะเมื่อหน้าเว็บส่งช่องนี้มา (หน้าเก่าที่ไม่ส่ง = คงค่าเดิม) · ส่ง null = ลบค่า */
+    const touchBody = weight_kg !== undefined || height_cm !== undefined;
+    const bodyIn = parseBodyInput(weight_kg, height_cm, body_measure_source);
+    if ('error' in bodyIn) { set.status = 400; return { success: false, message: bodyIn.error }; }
+    const saveBody = touchBody && await bodyColumnsReady();
 
     try {
         const existing = await nurse`
@@ -462,6 +489,12 @@ export const updatePatient = async ({ body, set }: Context) => {
             WHERE admission_list_id = ${admission_list_id}
             RETURNING *
         `;
+        if (saveBody) {
+            await nurse`
+                UPDATE admission_list
+                SET weight_kg = ${bodyIn.w}, height_cm = ${bodyIn.h}, body_measure_source = ${bodyIn.src}
+                WHERE admission_list_id = ${admission_list_id}`;
+        }
 
         const updatedPatient = updated[0];
         return {
@@ -1181,4 +1214,30 @@ export const getPatientsRegisterByWard = async ({ params, set }: Context) => {
             message: 'Internal Server Error'
         };
     }
+};
+
+/**
+ * น้ำหนัก/ส่วนสูงที่มีอยู่แล้วของ AN ไว้เติมช่องในหน้าลงทะเบียน
+ * register = การรับเข้าหอก่อนหน้า (รับย้าย) · his = ซักประวัติใน HIS (opdscreen)
+ */
+export const getBodyMeasure = async ({ params, query, set }: Context) => {
+    const an = String((params as { an?: string }).an ?? '').trim();
+    if (!an || an.length > 20) { set.status = 400; return { success: false, message: 'กรุณาระบุ AN' }; }
+    /* ?id=admission_list_id → ส่งค่าของแถวนั้นมาด้วย (หน้าแก้ไขการรับเข้า) */
+    const id = Number((query as { id?: string } | undefined)?.id);
+    const [reg, hisVal, row] = await Promise.allSettled([
+        registerBodyOf(an), hisBodyOf(an), Number.isInteger(id) && id > 0 ? rowBodyOf(id, an) : Promise.resolve(null),
+    ]);
+    if (reg.status === 'rejected') console.error('Body measure (register) error:', reg.reason);
+    if (hisVal.status === 'rejected') console.error('Body measure (HIS) error:', hisVal.reason);
+    if (row.status === 'rejected') console.error('Body measure (row) error:', row.reason);
+    return {
+        success: true,
+        ready: await bodyColumnsReady(),
+        data: {
+            register: reg.status === 'fulfilled' ? reg.value : null,
+            his: hisVal.status === 'fulfilled' ? hisVal.value : null,
+            row: row.status === 'fulfilled' ? row.value : null,
+        },
+    };
 };

@@ -35,7 +35,7 @@ const app = new Elysia()
       path: "/docs",
       documentation: {
         info: {
-          title: "PYHOS x NIS API",
+          title: "PYHOS x SAPA⁷ API",
           version: "1.0.50",
         },
         tags: [
