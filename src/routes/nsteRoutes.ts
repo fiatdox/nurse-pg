@@ -1,7 +1,7 @@
 import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import {
-    getNsteAccess, listNsteCandidates, listNsteCases, openNsteCase, ackNsteCase, setNsteCaseStatus, getNsteCase, saveNsteStep,
+    getNsteAccess, nsteAnalytics, listNsteCandidates, previewNsteCandidate, listNsteCases, openNsteCase, ackNsteCase, setNsteCaseStatus, getNsteCase, saveNsteStep,
 } from '../controllers/nsteController';
 import { listTaskMembers, searchStaffForTask, addTaskMember, removeTaskMember } from '../controllers/specialTaskController';
 
@@ -16,9 +16,17 @@ export const nsteRoutes = new Elysia({ prefix: '/api/v1/nste' })
         query: t.Object({ date: t.String() }),
         detail: { summary: 'visit ในวันที่เลือกที่สั่ง hs Troponin I (OPD/ER) หรือได้รหัส R07.4/I20.0/I21.4 — เสนอให้เปิดเคส (พยาบาล/CM)' },
     })
+    .get('/candidates/:vn', previewNsteCandidate, {
+        params: t.Object({ vn: t.String({ pattern: '^[0-9]{1,20}$' }) }),
+        detail: { summary: 'ดูข้อมูลจาก HIS ของผู้ป่วยที่เข้าเกณฑ์ก่อนเปิดเคส (อ่านอย่างเดียว ไม่สร้างเคส)' },
+    })
     .get('/cases', listNsteCases, {
         query: t.Object({ from: t.String(), to: t.String(), status: t.Optional(t.String()) }),
         detail: { summary: 'รายการเคสตามวันที่มา (ไม่เกิน 366 วัน) พร้อมสถานะ F1–F12' },
+    })
+    .get('/analytics', nsteAnalytics, {
+        query: t.Object({ from: t.String(), to: t.String() }),
+        detail: { summary: 'Dashboard: ช่วงเวลาของทุกช่วงในเส้นทางผู้ป่วย เวลาในแต่ละขั้น F รหัสล่าช้า และการดูแลตามแนวทาง (หนึ่งแถวต่อเคส ไม่เกิน 366 วัน)' },
     })
     .post('/cases', openNsteCase, {
         body: t.Object({ vn: t.String({ maxLength: 20 }) }),

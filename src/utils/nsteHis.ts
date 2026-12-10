@@ -34,6 +34,40 @@ const ageAt = (birthday: string | null, at: string) => {
 };
 const sexOf = (v: unknown) => (v === '1' ? 'ชาย' : v === '2' ? 'หญิง' : null);
 
+/* ---------- เกณฑ์ปกติ Troponin (จาก lab_items_normal_value ของ HIS) ---------- */
+
+/**
+ * ค่าปกติอ่านจาก HIS ให้ตรงกับที่ห้องแล็บตั้งไว้ เช่น 1054 = "M : <19.8 ,F : <11.6" (ng/L)
+ * รองรับ "M:<x, F:<y" และ "<x" (ใช้ทั้งสองเพศ) · อ่านไม่ออก = ไม่ระบุสี
+ */
+type TropRef = { M: number | null; F: number | null };
+let tropRefCache: { at: number; map: Map<number, TropRef> } | null = null;
+const parseRef = (txt: string): TropRef => {
+    const num = (re: RegExp) => { const m = txt.match(re); return m ? Number(m[1]) : null; };
+    const male = num(/\bM\s*:?\s*[<≤]?\s*=?\s*(\d+(?:\.\d+)?)/i);
+    const female = num(/\bF\s*:?\s*[<≤]?\s*=?\s*(\d+(?:\.\d+)?)/i);
+    if (male !== null || female !== null) return { M: male, F: female };
+    const any = num(/^\s*[<≤]\s*=?\s*(\d+(?:\.\d+)?)\s*$/);
+    return { M: any, F: any };
+};
+const tropRefs = async () => {
+    if (tropRefCache && Date.now() - tropRefCache.at < 3600_000) return tropRefCache.map;
+    const [rows] = await his.query<RowDataPacket[]>(
+        `SELECT lab_items_code, lab_items_normal_value FROM lab_items WHERE lab_items_code IN (?)`, [TROP_CODES]);
+    const map = new Map(rows.map(r => [Number(r.lab_items_code), parseRef(String(r.lab_items_normal_value ?? ''))]));
+    tropRefCache = { at: Date.now(), map };
+    return map;
+};
+export type TropFlag = 'normal' | 'high' | 'very_high';
+/** ระดับของค่า: ไม่เกินเกณฑ์ / สูงกว่าเกณฑ์ / สูงตั้งแต่ 5 เท่าของเกณฑ์ขึ้นไป */
+const tropFlag = (refs: Map<number, TropRef>, code: unknown, sexCode: unknown, value: unknown) => {
+    const ref = refs.get(Number(code));
+    const upper = !ref ? null : sexCode === '1' ? ref.M : sexCode === '2' ? ref.F : (ref.M !== null && ref.F !== null ? Math.min(ref.M, ref.F) : ref.M ?? ref.F);
+    const val = numOf(value);
+    const flag: TropFlag | null = upper === null || val === null ? null : val >= upper * 5 ? 'very_high' : val >= upper ? 'high' : 'normal';
+    return { ref_upper: upper, flag };
+};
+
 /* ---------- ยาที่ติดตาม (จัดกลุ่มจากชื่อใน drugitems) ---------- */
 
 export const DRUG_CLASSES = ['aspirin', 'p2y12', 'anticoag', 'statin', 'beta_blocker', 'acei_arb'] as const;
@@ -67,15 +101,22 @@ const trackedDrugs = async () => {
 export interface Candidate {
     vn: string; hn: string; an: string | null; name: string; sex: string | null; age_y: number | null;
     visit_date: string; arrive_at: string | null; entry_point: 'ER' | 'OPD'; clinic: string | null;
-    trop_first: { value: string | null; order_at: string | null } | null;
+    trop_first: { value: string | null; order_at: string | null; ref_upper: number | null; flag: TropFlag | null } | null;
     icd10: string[]; trigger: 'troponin' | 'icd';
+    /** Troponin ทุกครั้งของวันที่มาและวันถัดไป (ช่วงตรวจซ้ำ 0/1–3 ชม.) */
+    trop_series: { count: number; max: { value: string | null; ref_upper: number | null; flag: TropFlag | null } | null; delta_pct: number | null; last_at: string | null };
+    /** สัญญาณชีพแรกรับ (opdscreen) */
+    vitals: { bps: number | null; bpd: number | null; pulse: number | null; rr: number | null; o2sat: number | null } | null;
+    /** รับไว้ในโรงพยาบาล */
+    admit: { ward: string | null; admit_at: string | null } | null;
 }
 
 /** visit ของวันที่เลือกที่สั่ง Troponin จาก OPD/ER หรือได้รหัส R07.4 / I20.0 / I21.4 */
 export const candidatesOn = async (date: string): Promise<Candidate[]> => {
     const [trop] = await his.query<RowDataPacket[]>(
         `SELECT h.vn, MIN(CONCAT(DATE_FORMAT(h.order_date, '%Y-%m-%d'), ' ', TIME_FORMAT(h.order_time, '%H:%i'))) AS order_at,
-                SUBSTRING_INDEX(GROUP_CONCAT(o.lab_order_result ORDER BY h.order_date, h.order_time), ',', 1) AS first_value
+                SUBSTRING_INDEX(GROUP_CONCAT(o.lab_order_result ORDER BY h.order_date, h.order_time), ',', 1) AS first_value,
+                SUBSTRING_INDEX(GROUP_CONCAT(o.lab_items_code ORDER BY h.order_date, h.order_time), ',', 1) AS first_code
          FROM lab_head h JOIN lab_order o ON o.lab_order_number = h.lab_order_number
          WHERE h.order_date = ? AND h.department = 'OPD' AND o.lab_items_code IN (?)
          GROUP BY h.vn`, [date, TROP_CODES]);
@@ -85,7 +126,8 @@ export const candidatesOn = async (date: string): Promise<Candidate[]> => {
     */
     const [tropIpd] = await his.query<RowDataPacket[]>(
         `SELECT i.vn, MIN(CONCAT(DATE_FORMAT(h.order_date, '%Y-%m-%d'), ' ', TIME_FORMAT(h.order_time, '%H:%i'))) AS order_at,
-                SUBSTRING_INDEX(GROUP_CONCAT(o.lab_order_result ORDER BY h.order_date, h.order_time), ',', 1) AS first_value
+                SUBSTRING_INDEX(GROUP_CONCAT(o.lab_order_result ORDER BY h.order_date, h.order_time), ',', 1) AS first_value,
+                SUBSTRING_INDEX(GROUP_CONCAT(o.lab_items_code ORDER BY h.order_date, h.order_time), ',', 1) AS first_code
          FROM lab_head h JOIN lab_order o ON o.lab_order_number = h.lab_order_number
          JOIN ipt i ON i.an = h.vn
          WHERE h.order_date = ? AND h.department = 'IPD' AND o.lab_items_code IN (?)
@@ -113,13 +155,59 @@ export const candidatesOn = async (date: string): Promise<Candidate[]> => {
          LEFT JOIN er_regist e ON e.vn = o.vn
          WHERE o.vn IN (?)
          ORDER BY o.vsttime`, [vns]);
+    const refs = await tropRefs();
+    const hns = [...new Set(visits.map(v => String(v.hn)))];
+    const ans = visits.map(v => s(v.an)).filter((x): x is string => !!x);
+    const [series, vit, adm] = await Promise.all([
+        hns.length ? his.query<RowDataPacket[]>(
+            `SELECT h.hn, o.lab_items_code, o.lab_order_result,
+                    DATE_FORMAT(h.order_date, '%Y-%m-%d') AS od, TIME_FORMAT(h.order_time, '%H:%i') AS ot
+             FROM lab_head h JOIN lab_order o ON o.lab_order_number = h.lab_order_number
+             WHERE h.hn IN (?) AND o.lab_items_code IN (?) AND h.order_date BETWEEN ? AND ?
+             ORDER BY h.order_date, h.order_time, h.lab_order_number`, [hns, TROP_CODES, date, addDays(date, 1)]).then(r => r[0]) : [],
+        his.query<RowDataPacket[]>(
+            `SELECT vn, bps, bpd, pulse, rr, o2sat FROM opdscreen WHERE vn IN (?)`, [vns]).then(r => r[0]),
+        ans.length ? his.query<RowDataPacket[]>(
+            `SELECT i.an, w.name AS ward_name, DATE_FORMAT(i.regdate, '%Y-%m-%d') AS rd, TIME_FORMAT(i.regtime, '%H:%i') AS rt
+             FROM ipt i LEFT JOIN ward w ON w.ward = i.ward WHERE i.an IN (?)`, [ans]).then(r => r[0]) : [],
+    ]);
+    const seriesBy = new Map<string, RowDataPacket[]>();
+    for (const r of series) {
+        const k = String(r.hn);
+        if (!seriesBy.has(k)) seriesBy.set(k, []);
+        seriesBy.get(k)!.push(r);
+    }
+    const vitBy = new Map(vit.map(r => [String(r.vn), r]));
+    const admBy = new Map(adm.map(r => [String(r.an), r]));
+    const n = (x: unknown) => (x == null || x === '' || !Number.isFinite(Number(x)) ? null : Number(x));
+    const seriesOf = (hn: string, sex: string | null): Candidate['trop_series'] => {
+        const rows = (seriesBy.get(hn) ?? []).filter(r => r.lab_order_result != null && String(r.lab_order_result).trim() !== '');
+        if (!rows.length) return { count: 0, max: null, delta_pct: null, last_at: null };
+        let top = rows[0], topVal = numOf(rows[0].lab_order_result);
+        for (const r of rows) {
+            const v = numOf(r.lab_order_result);
+            if (v !== null && (topVal === null || v > topVal)) { top = r; topVal = v; }
+        }
+        const first = numOf(rows[0].lab_order_result);
+        const last = rows[rows.length - 1];
+        return {
+            count: rows.length,
+            max: { value: clean(top.lab_order_result), ...tropFlag(refs, top.lab_items_code, sex, top.lab_order_result) },
+            delta_pct: rows.length > 1 && first !== null && first > 0 && topVal !== null ? Math.round(((topVal - first) / first) * 1000) / 10 : null,
+            last_at: dt(last.od, last.ot),
+        };
+    };
     return visits.map(v => {
         const vn = String(v.vn), t = tropBy.get(vn), codes = dxBy.get(vn) ?? [];
+        const sv = vitBy.get(vn), ad = v.an ? admBy.get(String(v.an)) : undefined;
         return {
+            trop_series: seriesOf(String(v.hn), s(v.sex)),
+            vitals: sv ? { bps: n(sv.bps), bpd: n(sv.bpd), pulse: n(sv.pulse), rr: n(sv.rr), o2sat: n(sv.o2sat) } : null,
+            admit: ad ? { ward: clean(ad.ward_name), admit_at: dt(ad.rd, ad.rt) } : null,
             vn, hn: String(v.hn), an: s(v.an), name: String(clean(v.name) ?? '').trim(), sex: sexOf(v.sex),
             age_y: ageAt(s(v.birthday), String(v.vstdate)), visit_date: String(v.vstdate),
             arrive_at: s(v.er_at) ?? dt(v.vstdate, v.vsttime), entry_point: v.er_at ? 'ER' : 'OPD', clinic: clean(v.clinic),
-            trop_first: t ? { value: clean(t.first_value), order_at: s(t.order_at) } : null,
+            trop_first: t ? { value: clean(t.first_value), order_at: s(t.order_at), ...tropFlag(refs, t.first_code, s(v.sex), t.first_value) } : null,
             icd10: codes, trigger: t ? 'troponin' : 'icd',
         };
     });
@@ -202,7 +290,7 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
 
     /* Troponin ทุกครั้งตั้งแต่วันมาจนจำหน่าย */
     const [tr] = await his.query<RowDataPacket[]>(
-        `SELECT h.lab_order_number, i.lab_items_name, i.lab_items_unit, o.lab_order_result,
+        `SELECT h.lab_order_number, o.lab_items_code, i.lab_items_name, i.lab_items_unit, o.lab_order_result,
                 DATE_FORMAT(h.order_date, '%Y-%m-%d') AS od, TIME_FORMAT(h.order_time, '%H:%i') AS ot,
                 DATE_FORMAT(h.receive_date, '%Y-%m-%d') AS rd, TIME_FORMAT(h.receive_time, '%H:%i') AS rt,
                 DATE_FORMAT(h.report_date, '%Y-%m-%d') AS pd, TIME_FORMAT(h.report_time, '%H:%i') AS pt
@@ -212,6 +300,7 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
          ORDER BY h.order_date, h.order_time, h.lab_order_number`, [c.hn, TROP_CODES, c.visit_date, labEnd]);
     const first = tr.length ? numOf(tr[0].lab_order_result) : null;
     const firstAt = tr.length ? dt(tr[0].od, tr[0].ot) : null;
+    const refs = await tropRefs();
     const troponin = tr.map(r => {
         const val = numOf(r.lab_order_result);
         const orderAt = dt(r.od, r.ot);
@@ -221,6 +310,7 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
             order_at: orderAt, receive_at: dt(r.rd, r.rt), report_at: dt(r.pd, r.pt),
             hour: mins === null ? null : Math.round(mins / 6) / 10,
             delta_pct: val !== null && first !== null && first > 0 && r !== tr[0] ? Math.round(((val - first) / first) * 1000) / 10 : null,
+            ...tropFlag(refs, r.lab_items_code, s(v.sex), r.lab_order_result),
         };
     });
 
@@ -345,3 +435,76 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
 
 export type CaseSnapshot = Awaited<ReturnType<typeof caseSnapshot>>;
 export { minutesDiff, daysDiff };
+
+/* ---------- Dashboard: เวลาจาก HIS ของหลายเคสพร้อมกัน ---------- */
+
+export interface CaseHisTimes {
+    an: string | null;
+    /** Troponin 2 ครั้งแรก (วันที่มาและวันถัดไป) */
+    trop: { order_at: string | null; report_at: string | null }[];
+    trop_count: number;
+    /** เวลาสั่งยาครั้งแรกของแต่ละกลุ่มใน visit/admit นี้ */
+    meds: Partial<Record<DrugClass, string>>;
+    discharge_at: string | null;
+}
+
+/**
+ * ดึงเวลาจาก HIS ของทุกเคสในช่วงที่เลือกด้วย query ชุดเดียว (ไม่วนทีละเคส)
+ * Troponin: ผูกกับเคสด้วย HN + วันที่สั่งอยู่ในวันที่มาหรือวันถัดไป · ยา: ผูกด้วย VN หรือ AN ของเคส
+ */
+export const analyticsHis = async (cases: { case_id: number; hn: string; vn: string; an: string | null; visit_date: string }[]) => {
+    const out = new Map<number, CaseHisTimes>();
+    if (!cases.length) return out;
+    const hns = [...new Set(cases.map(c => c.hn))];
+    const vns = cases.map(c => c.vn);
+    const dates = cases.map(c => c.visit_date).sort();
+    const from = dates[0], to = dates[dates.length - 1];
+
+    const [ov] = await his.query<RowDataPacket[]>(`SELECT vn, an FROM ovst WHERE vn IN (?)`, [vns]);
+    const anOfVn = new Map(ov.map(r => [String(r.vn), s(r.an)]));
+    const anOf = (c: { vn: string; an: string | null }) => c.an ?? anOfVn.get(c.vn) ?? null;
+    const ans = [...new Set(cases.map(anOf).filter((x): x is string => !!x))];
+
+    const drugs = await trackedDrugs();
+    const icodes = [...drugs.keys()];
+    const [[tr], [ip], [rx]] = await Promise.all([
+        his.query<RowDataPacket[]>(
+            `SELECT DISTINCT h.lab_order_number, h.hn, DATE_FORMAT(h.order_date, '%Y-%m-%d') AS od, TIME_FORMAT(h.order_time, '%H:%i') AS ot,
+                    DATE_FORMAT(h.report_date, '%Y-%m-%d') AS pd, TIME_FORMAT(h.report_time, '%H:%i') AS pt
+             FROM lab_head h JOIN lab_order o ON o.lab_order_number = h.lab_order_number
+             WHERE h.hn IN (?) AND o.lab_items_code IN (?) AND h.order_date BETWEEN ? AND ?
+               AND o.lab_order_result IS NOT NULL AND TRIM(o.lab_order_result) <> ''
+             ORDER BY h.order_date, h.order_time, h.lab_order_number`, [hns, TROP_CODES, from, addDays(to, 1)]),
+        ans.length ? his.query<RowDataPacket[]>(
+            `SELECT an, DATE_FORMAT(dchdate, '%Y-%m-%d') AS dd, TIME_FORMAT(dchtime, '%H:%i') AS dt FROM ipt WHERE an IN (?)`, [ans])
+            : Promise.resolve([[] as RowDataPacket[]] as const),
+        icodes.length ? his.query<RowDataPacket[]>(
+            `SELECT hn, vn, an, icode, DATE_FORMAT(rxdate, '%Y-%m-%d') AS rd, TIME_FORMAT(rxtime, '%H:%i') AS rt
+             FROM opitemrece
+             WHERE hn IN (?) AND icode IN (?) AND rxdate BETWEEN ? AND ?
+             ORDER BY rxdate, rxtime`, [hns, icodes, from, addDays(to, 60)])
+            : Promise.resolve([[] as RowDataPacket[]] as const),
+    ]);
+    const dchBy = new Map(ip.map(r => [String(r.an), dt(r.dd, r.dt)]));
+
+    for (const c of cases) {
+        const an = anOf(c);
+        const last = addDays(c.visit_date, 1);
+        const mine = tr.filter(r => String(r.hn) === c.hn && String(r.od) >= c.visit_date && String(r.od) <= last);
+        const meds: Partial<Record<DrugClass, string>> = {};
+        for (const r of rx) {
+            if (String(r.hn) !== c.hn) continue;
+            if (!(String(r.vn ?? '') === c.vn || (an && String(r.an ?? '') === an))) continue;
+            const at = dt(r.rd, r.rt);
+            for (const k of drugs.get(String(r.icode))?.classes ?? []) if (at && !meds[k]) meds[k] = at;
+        }
+        out.set(c.case_id, {
+            an,
+            trop: mine.slice(0, 2).map(r => ({ order_at: dt(r.od, r.ot), report_at: dt(r.pd, r.pt) })),
+            trop_count: mine.length,
+            meds,
+            discharge_at: an ? dchBy.get(an) ?? null : null,
+        });
+    }
+    return out;
+};

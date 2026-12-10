@@ -2,7 +2,7 @@ import { nurse } from '../db';
 import { resolveGroups } from '../utils/userGroup';
 import { tasksOf } from '../utils/specialTask';
 import { sanitizeHTML } from '../utils/sanitize';
-import { candidatesOn, visitForCase, namesOf, caseSnapshot, minutesDiff, type CaseSnapshot } from '../utils/nsteHis';
+import { candidatesOn, visitForCase, namesOf, caseSnapshot, minutesDiff, analyticsHis, type CaseSnapshot } from '../utils/nsteHis';
 import {
     STEP_CODES, STEP_STATUS, STEP_WRITER, DELAY_CODES, isStepCode, cleanStepData, type StepCode, type StepStatus,
 } from '../utils/nsteSteps';
@@ -87,6 +87,27 @@ export const listNsteCandidates = async ({ query, set, user }: Ctx) => {
         return { success: true, data: list.map(c => ({ ...c, case_id: opened.get(c.vn) ?? null })) };
     } catch (e) {
         return serverError(set, 'candidates', e);
+    }
+};
+
+/**
+ * ดูรายละเอียดจาก HIS ของ visit ก่อนตัดสินใจเปิดเคส — อ่านอย่างเดียว ไม่สร้างเคส ไม่เขียนอะไร
+ * เปิดได้เฉพาะ visit ที่เข้าเกณฑ์ (สั่ง Troponin หรือได้รหัส R07.4/I20.0/I21.4) กันใช้เป็นช่องดูประวัติผู้ป่วยทั่วไป
+ */
+export const previewNsteCandidate = async ({ params, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canNurse) return fail(set, 403, 'เฉพาะพยาบาลและ Case Manager');
+    const vn = String((params as { vn?: string } | undefined)?.vn ?? '').trim();
+    if (!/^\d{1,20}$/.test(vn)) return fail(set, 400, 'VN ไม่ถูกต้อง');
+    try {
+        const v = await visitForCase(vn);
+        if (!v) return fail(set, 404, 'ไม่พบ visit นี้ใน HIS');
+        if (v.trigger === 'manual') return fail(set, 403, 'visit นี้ไม่เข้าเกณฑ์ NSTE-CARE');
+        const [c] = await nurse`SELECT case_id FROM nste_cases WHERE vn = ${vn}`;
+        const his = await caseSnapshot({ hn: v.hn, vn: v.vn, an: v.an, visit_date: v.visit_date });
+        return { success: true, data: { visit: v, case_id: c ? Number(c.case_id) : null, his } };
+    } catch (e) {
+        return serverError(set, 'preview', e);
     }
 };
 
@@ -392,5 +413,104 @@ export const saveNsteStep = async ({ params, body, set, user }: Ctx) => {
         return { success: true, message: `บันทึก ${code} แล้ว`, data: { version: r.version } };
     } catch (e) {
         return serverError(set, 'save step', e);
+    }
+};
+
+/* ---------- Dashboard วิเคราะห์เวลาในกระบวนการ ---------- */
+
+/**
+ * หนึ่งแถวต่อเคส: ช่วงเวลา (นาที) ของทุกช่วงในเส้นทางผู้ป่วย + เวลาที่ใช้ในแต่ละขั้น F + รหัสล่าช้า + ตัวชี้วัดการดูแลตามแนวทาง
+ * หน้าจอรวมผล (มัธยฐาน/เปอร์เซ็นไทล์/ร้อยละเกินเป้า) และกรองเองตามจุดรับ ความเสี่ยง ช่วงเวลาที่มาถึง
+ * ค่าเวลาที่ติดลบ (บันทึกเวลาย้อนผิดลำดับ) ตัดทิ้งเป็น null ไม่นำไปคำนวณ
+ */
+export const nsteAnalytics = async ({ query, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canView) return fail(set, 403, 'ไม่มีสิทธิ์ดูข้อมูล NSTE-CARE');
+    const from = String(query?.from ?? ''), to = String(query?.to ?? '');
+    if (!ISO.test(from) || !ISO.test(to) || from > to) return fail(set, 400, 'ช่วงวันที่ไม่ถูกต้อง');
+    if ((Date.parse(to) - Date.parse(from)) / 864e5 > 366) return fail(set, 400, 'เลือกช่วงได้ไม่เกิน 366 วัน');
+    try {
+        const cases = await nurse`
+            SELECT case_id, hn, vn, an, TO_CHAR(visit_date, 'YYYY-MM-DD') AS visit_date,
+                   TO_CHAR(arrive_at, 'YYYY-MM-DD HH24:MI') AS arrive_at, entry_point, status,
+                   TO_CHAR(opened_at, 'YYYY-MM-DD HH24:MI') AS opened_at, TO_CHAR(ack_at, 'YYYY-MM-DD HH24:MI') AS ack_at,
+                   TO_CHAR(closed_at, 'YYYY-MM-DD HH24:MI') AS closed_at
+            FROM nste_cases WHERE visit_date BETWEEN ${from} AND ${to}
+            ORDER BY visit_date, arrive_at NULLS LAST, case_id`;
+        const ids = cases.map(c => Number(c.case_id));
+        const steps = ids.length ? await nurse`
+            SELECT case_id, step_code, status, TO_CHAR(started_at, 'YYYY-MM-DD HH24:MI') AS started_at,
+                   TO_CHAR(finished_at, 'YYYY-MM-DD HH24:MI') AS finished_at, delay_code, data
+            FROM nste_steps WHERE case_id IN ${nurse(ids)}` : [];
+        const stepsOf = new Map<number, Record<string, { status: StepStatus; started_at: string | null; finished_at: string | null; delay_code: string | null; data: Record<string, unknown> }>>();
+        for (const r of steps) {
+            const id = Number(r.case_id);
+            if (!stepsOf.has(id)) stepsOf.set(id, {});
+            stepsOf.get(id)![String(r.step_code)] = {
+                status: r.status as StepStatus, started_at: r.started_at, finished_at: r.finished_at,
+                delay_code: r.delay_code, data: (r.data ?? {}) as Record<string, unknown>,
+            };
+        }
+        const hisBy = await analyticsHis(cases.map(c => ({
+            case_id: Number(c.case_id), hn: String(c.hn), vn: String(c.vn), an: c.an ? String(c.an) : null, visit_date: String(c.visit_date),
+        })));
+
+        const pos = (m: number | null) => (m === null || m < 0 ? null : m);
+        const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+        const rows = cases.map(c => {
+            const id = Number(c.case_id);
+            const st = stepsOf.get(id) ?? {};
+            const d = (k: StepCode) => st[k]?.data ?? {};
+            const h = hisBy.get(id);
+            const arrive: string | null = c.arrive_at ?? null;
+            const t0 = h?.trop[0] ?? null, t1 = h?.trop[1] ?? null;
+            const dxAt = str(d('F5').dx_at);
+            const cagTarget = str(d('F5').cag_target);
+            const f7 = d('F7');
+            const echoMin = str(f7.requested_date) && str(f7.done_date)
+                ? (Date.parse(String(f7.done_date)) - Date.parse(String(f7.requested_date))) / 60000 : null;
+            const stepInfo: Record<string, { status: StepStatus; delay: string | null; dur: number | null }> = {};
+            for (const k of STEP_CODES) {
+                const s = st[k];
+                stepInfo[k] = s
+                    ? { status: s.status, delay: s.delay_code, dur: s.status === 'done' ? pos(minutesDiff(s.started_at, s.finished_at)) : null }
+                    : { status: 'pending', delay: null, dur: null };
+            }
+            return {
+                case_id: id, hn: c.hn, visit_date: c.visit_date, arrive_at: arrive, entry_point: c.entry_point, status: c.status,
+                risk_level: str(d('F5').risk_level), cag_target: cagTarget,
+                final_dx: str(d('F12').final_dx), disposition: str(d('F10').disposition),
+                /** ช่วงเวลาเป็นนาที */
+                iv: {
+                    door_ecg: pos(minutesDiff(arrive, str(d('F2').ecg_at))),
+                    door_open: pos(minutesDiff(arrive, c.opened_at)),
+                    open_ack: pos(minutesDiff(c.opened_at, c.ack_at)),
+                    door_trop_order: pos(minutesDiff(arrive, t0?.order_at ?? null)),
+                    trop_tat: pos(minutesDiff(t0?.order_at ?? null, t0?.report_at ?? null)),
+                    door_trop_result: pos(minutesDiff(arrive, t0?.report_at ?? null)),
+                    trop_repeat: pos(minutesDiff(t0?.order_at ?? null, t1?.order_at ?? null)),
+                    door_aspirin: pos(minutesDiff(arrive, h?.meds.aspirin ?? null)),
+                    door_anticoag: pos(minutesDiff(arrive, h?.meds.anticoag ?? null)),
+                    door_p2y12: pos(minutesDiff(arrive, h?.meds.p2y12 ?? null)),
+                    door_dx: pos(minutesDiff(arrive, dxAt)),
+                    consult_reply: pos(minutesDiff(str(d('F6').sent_at), str(d('F6').replied_at))),
+                    echo_wait: echoMin !== null && echoMin >= 0 ? echoMin : null,
+                    dx_cag: pos(minutesDiff(dxAt, str(d('F9').done_at))),
+                    door_discharge: pos(minutesDiff(arrive, h?.discharge_at ?? null)),
+                },
+                steps: stepInfo,
+                care: {
+                    trop_serial: (h?.trop_count ?? 0) >= 2,
+                    aspirin: !!h?.meds.aspirin, p2y12: !!h?.meds.p2y12, anticoag: !!h?.meds.anticoag,
+                    statin: !!h?.meds.statin, beta_blocker: !!h?.meds.beta_blocker, acei_arb: !!h?.meds.acei_arb,
+                    echo_done: !!str(f7.done_date),
+                    cag_done: !!str(d('F9').done_at),
+                    follow_attended: str(d('F12').attended),
+                },
+            };
+        });
+        return { success: true, data: { from, to, delay_codes: DELAY_CODES, rows } };
+    } catch (e) {
+        return serverError(set, 'analytics', e);
     }
 };
