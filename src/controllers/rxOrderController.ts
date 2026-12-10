@@ -1150,7 +1150,7 @@ export const rejectRxOrder = async ({ params, body, user, set }: Context & { use
     const id = Number((params as { id?: string }).id);
     if (!Number.isInteger(id)) { set.status = 400; return { success: false, message: 'เลขที่ไม่ถูกต้อง' }; }
 
-    const b = body as { reason?: string; category?: string } | undefined;
+    const b = body as { reason?: string; category?: string; his_cancelled?: boolean } | undefined;
     const reason = String(b?.reason ?? '').trim();
     /*
       กลุ่มเหตุผล (ใช้ทำสถิติ) บังคับเลือก · ข้อความอิสระยังเก็บไว้เป็นรายละเอียดให้หอรู้ว่าต้องแก้อะไร
@@ -1169,14 +1169,34 @@ export const rejectRxOrder = async ({ params, body, user, set }: Context & { use
     const text = (sanitizeHTML(reason || cat.label) ?? '').slice(0, 500);
 
     try {
-        return await transition(id, ['submitted', 'acknowledged'], set, actor, () => nurse`
+        /*
+          ส่งกลับได้ตั้งแต่ส่งมาจนจัดยาเสร็จ (ยังไม่ถึงมือตึก) — เช่น ระหว่างจัดยาเพิ่งเห็นว่าแปะสติกเกอร์ HN ผิดคน
+          ตีกลับให้หอแก้ปลอดภัยกว่าให้ห้องยาแก้ HN เอง
+
+          หลังคีย์ลง HIS แล้ว (completed / prepared) รายการยาอยู่ใน HIS แล้ว ต้องยืนยันว่ายกเลิก/แก้ใน HIS แล้ว
+          ไม่งั้นหอส่งฉบับแก้มา จะถูกคีย์ซ้ำเป็นยาสองชุด
+          อัปเดตด้วยสถานะที่อ่านได้ตรงตัว: ถ้าระหว่างนั้นมีคนกดคีย์เสร็จ ใบจะชน 409 ไม่หลุดไปโดยไม่ได้ยืนยัน HIS
+        */
+        const cur = await nurse`SELECT status FROM rx_orders WHERE rx_order_id = ${id}`;
+        const from = String(cur[0]?.status ?? '');
+        const afterKey = from === 'completed' || from === 'prepared';
+        if (afterKey && b?.his_cancelled !== true) {
+            set.status = 400;
+            return { success: false, message: 'ใบนี้คีย์ลง HIS แล้ว กรุณายกเลิก/แก้รายการใน HIS ก่อน แล้วติ๊กยืนยันจึงส่งกลับได้' };
+        }
+        const allowed = ['submitted', 'acknowledged', 'completed', 'prepared'];
+        return await transition(id, allowed, set, actor, () => nurse`
             UPDATE rx_orders
             SET status = 'rejected', rejected_by = ${actor.username},
                 rejected_by_name = ${actor.fullname}, rejected_at = now(),
                 reject_reason = ${text}, reject_category = ${category}
-            WHERE rx_order_id = ${id} AND status IN ('submitted', 'acknowledged')
+            WHERE rx_order_id = ${id} AND status = ${allowed.includes(from) ? from : '__none__'}
             RETURNING rx_order_id, status, rejected_by_name, reject_category
-        ` as unknown as Promise<Record<string, unknown>[]>, 'reject', { reason: text, category, category_label: cat.label });
+        ` as unknown as Promise<Record<string, unknown>[]>, 'reject', {
+            reason: text, category, category_label: cat.label,
+            /* ส่งกลับจากขั้นไหน — แยกสถิติ "ก่อนคีย์" กับ "หลังคีย์" ได้ */
+            from_status: from, ...(afterKey ? { his_cancelled: true } : {}),
+        });
     } catch (error) {
         console.error('Reject rx order error:', error);
         set.status = 500;
