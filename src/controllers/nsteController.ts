@@ -1,0 +1,396 @@
+import { nurse } from '../db';
+import { resolveGroups } from '../utils/userGroup';
+import { tasksOf } from '../utils/specialTask';
+import { sanitizeHTML } from '../utils/sanitize';
+import { candidatesOn, visitForCase, namesOf, caseSnapshot, minutesDiff, type CaseSnapshot } from '../utils/nsteHis';
+import {
+    STEP_CODES, STEP_STATUS, STEP_WRITER, DELAY_CODES, isStepCode, cleanStepData, type StepCode, type StepStatus,
+} from '../utils/nsteSteps';
+
+/**
+ * NSTE-CARE — ติดตามผู้ป่วยเจ็บหน้าอก / NSTE-ACS ตาม Flow F1–F12 (หมวดงานเฉพาะกิจ)
+ *
+ * เคสเปิดจาก visit ใน HIS (1 VN = 1 เคส): ระบบเสนอรายชื่อที่สั่ง hs Troponin I หรือได้รหัส R07.4/I20.0/I21.4
+ * ไม่เปิดเคสเองจาก ICD-10 เพราะรหัสมักลงทีหลังตอนสรุป visit — พยาบาลกดเปิดเคส เวลาที่กด = เวลาแจ้งเตือน (Alert)
+ * Case Manager กดรับเคส = Acknowledge
+ *
+ * สิทธิ์ (ตรวจที่เซิร์ฟเวอร์ทุกครั้ง):
+ *   ดู / เปิดเคส / F1–F3 = กลุ่มงานพยาบาล + Case Manager + แอดมิน
+ *   รับเคส / F4–F12 / ปิด-ยกเลิกเคส = Case Manager (ตั้งที่หน้าตั้งค่า) + แอดมิน
+ * ข้อมูลจาก HIS อ่านอย่างเดียว ไม่เก็บสำเนาไว้ฝั่งเรา (ยกเว้น hn/vn/an/วันที่ที่ใช้ผูกเคส)
+ */
+
+type Ctx = {
+    body?: unknown; query?: Record<string, string | undefined>; params?: Record<string, string | undefined>;
+    set: { status?: number | string }; user?: unknown;
+};
+
+const missingSchema = (e: unknown) => ['42P01', '42703'].includes(String((e as { code?: string })?.code ?? ''));
+const NOT_READY = { success: false, ready: false, message: 'ยังไม่ได้ติดตั้งตาราง NSTE-CARE (ต้องรัน sql/2026-12-10_nste_care.sql)' };
+const fail = (set: Ctx['set'], status: number, message: string) => { set.status = status; return { success: false, message }; };
+const serverError = (set: Ctx['set'], label: string, e: unknown) => {
+    if (missingSchema(e)) { set.status = 503; return NOT_READY; }
+    console.error(`NSTE ${label} error:`, e);
+    set.status = 500;
+    return { success: false, message: 'Internal Server Error' };
+};
+const clean = (v: unknown) => (v == null ? null : sanitizeHTML(String(v)));
+const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const DT = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
+const nowLocal = () => {
+    const d = new Date(), p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+const access = async (user: unknown) => {
+    const info = await resolveGroups(user);
+    if (!info) return null;
+    const tasks = await tasksOf(info.username);
+    const isCm = tasks.includes('nste_cm');
+    const isNurse = info.groups.includes('nursing');
+    return {
+        info, isCm, isAdmin: info.isAdmin,
+        canView: isNurse || isCm || info.isAdmin,
+        canNurse: isNurse || isCm || info.isAdmin,
+        canCm: isCm || info.isAdmin,
+    };
+};
+type Access = NonNullable<Awaited<ReturnType<typeof access>>>;
+const canWriteStep = (a: Access, code: StepCode) => (STEP_WRITER[code] === 'nurse' ? a.canNurse : a.canCm);
+
+/** สิทธิ์ของผู้ใช้คนนี้ + ตัวเลือกรหัสล่าช้า (หน้าจอใช้ตัดสินว่าจะเปิดปุ่มไหน) */
+export const getNsteAccess = async ({ set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a) return fail(set, 401, 'ไม่พบข้อมูลผู้ใช้');
+    return {
+        success: true,
+        data: {
+            can_view: a.canView, can_nurse: a.canNurse, can_cm: a.canCm, is_cm: a.isCm, is_admin: a.isAdmin,
+            fullname: a.info.fullname, delay_codes: DELAY_CODES,
+        },
+    };
+};
+
+/** รายชื่อที่ระบบเสนอให้เปิดเคสในวันที่เลือก (ตัดที่เปิดแล้วออก แต่บอกเลขเคสไว้) */
+export const listNsteCandidates = async ({ query, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canNurse) return fail(set, 403, 'เฉพาะพยาบาลและ Case Manager');
+    const date = String(query?.date ?? '');
+    if (!ISO.test(date)) return fail(set, 400, 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD');
+    try {
+        const list = await candidatesOn(date);
+        let opened = new Map<string, number>();
+        if (list.length) {
+            const rows = await nurse`SELECT case_id, vn FROM nste_cases WHERE vn IN ${nurse(list.map(c => c.vn))}`;
+            opened = new Map(rows.map(r => [String(r.vn), Number(r.case_id)]));
+        }
+        return { success: true, data: list.map(c => ({ ...c, case_id: opened.get(c.vn) ?? null })) };
+    } catch (e) {
+        return serverError(set, 'candidates', e);
+    }
+};
+
+/** รายการเคสในช่วงวันที่มา พร้อมสถานะทุกขั้น */
+export const listNsteCases = async ({ query, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canView) return fail(set, 403, 'ไม่มีสิทธิ์ดูข้อมูล NSTE-CARE');
+    const from = String(query?.from ?? ''), to = String(query?.to ?? '');
+    if (!ISO.test(from) || !ISO.test(to) || from > to) return fail(set, 400, 'ช่วงวันที่ไม่ถูกต้อง');
+    if ((Date.parse(to) - Date.parse(from)) / 864e5 > 366) return fail(set, 400, 'เลือกช่วงได้ไม่เกิน 366 วัน');
+    const status = query?.status;
+    try {
+        const cases = await nurse`
+            SELECT c.case_id, c.hn, c.vn, c.an, TO_CHAR(c.visit_date, 'YYYY-MM-DD') AS visit_date,
+                   TO_CHAR(c.arrive_at, 'YYYY-MM-DD HH24:MI') AS arrive_at, c.entry_point, c.initial_icd10, c.trigger_source, c.status,
+                   c.opened_by_name, TO_CHAR(c.opened_at, 'YYYY-MM-DD HH24:MI') AS opened_at,
+                   c.ack_by_name, TO_CHAR(c.ack_at, 'YYYY-MM-DD HH24:MI') AS ack_at,
+                   TO_CHAR(c.closed_at, 'YYYY-MM-DD HH24:MI') AS closed_at,
+                   COALESCE(json_object_agg(s.step_code, json_build_object('status', s.status, 'delay', s.delay_code))
+                            FILTER (WHERE s.step_code IS NOT NULL), '{}') AS steps
+            FROM nste_cases c
+            LEFT JOIN nste_steps s ON s.case_id = c.case_id
+            WHERE c.visit_date BETWEEN ${from} AND ${to}
+              ${status && ['open', 'closed', 'cancelled'].includes(status) ? nurse`AND c.status = ${status}` : nurse``}
+            GROUP BY c.case_id
+            ORDER BY c.visit_date DESC, c.arrive_at DESC NULLS LAST, c.case_id DESC`;
+        const names = await namesOf([...new Set(cases.map(c => String(c.hn)))]);
+        return {
+            success: true,
+            data: cases.map(c => {
+                const n = names.get(String(c.hn));
+                return {
+                    case_id: Number(c.case_id), hn: c.hn, vn: c.vn, an: c.an, visit_date: c.visit_date, arrive_at: c.arrive_at,
+                    entry_point: c.entry_point, initial_icd10: c.initial_icd10, trigger_source: c.trigger_source, status: c.status,
+                    opened_by_name: clean(c.opened_by_name), opened_at: c.opened_at,
+                    ack_by_name: clean(c.ack_by_name), ack_at: c.ack_at, closed_at: c.closed_at,
+                    patient_name: n?.name ?? null, sex: n?.sex ?? null,
+                    steps: c.steps as Record<string, { status: StepStatus; delay: string | null }>,
+                };
+            }),
+        };
+    } catch (e) {
+        return serverError(set, 'list', e);
+    }
+};
+
+/** เปิดเคสจาก VN — สร้าง F1 (ลงทะเบียน) เสร็จทันที และ F2–F12 สถานะรอ */
+export const openNsteCase = async ({ body, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canNurse) return fail(set, 403, 'เฉพาะพยาบาลและ Case Manager');
+    const vn = String((body as { vn?: unknown })?.vn ?? '').trim();
+    if (!/^\d{6,20}$/.test(vn)) return fail(set, 400, 'VN ไม่ถูกต้อง');
+    try {
+        const ex = await nurse`SELECT case_id FROM nste_cases WHERE vn = ${vn} LIMIT 1`;
+        if (ex.length) return { success: true, message: 'เคสนี้เปิดไว้แล้ว', data: { case_id: Number(ex[0].case_id), existed: true } };
+
+        const v = await visitForCase(vn);
+        if (!v) return fail(set, 404, 'ไม่พบ visit นี้ใน HIS');
+
+        const now = nowLocal();
+        const caseId = await nurse.begin(async tx => {
+            const [c] = await tx`
+                INSERT INTO nste_cases (hn, vn, an, visit_date, arrive_at, entry_point, initial_icd10, trigger_source,
+                                        opened_by, opened_by_name)
+                VALUES (${v.hn}, ${v.vn}, ${v.an}, ${v.visit_date}, ${v.arrive_at}, ${v.entry_point}, ${v.initial_icd10}, ${v.trigger},
+                        ${a.info.username}, ${a.info.fullname})
+                ON CONFLICT (vn) DO NOTHING
+                RETURNING case_id`;
+            if (!c) return null;
+            const id = Number(c.case_id);
+            for (const code of STEP_CODES) {
+                const isF1 = code === 'F1';
+                await tx`
+                    INSERT INTO nste_steps (case_id, step_code, status, started_at, finished_at, responsible, responsible_name, updated_by, updated_by_name)
+                    VALUES (${id}, ${code}, ${isF1 ? 'done' : 'pending'}, ${isF1 ? v.arrive_at : null}, ${isF1 ? now : null},
+                            ${isF1 ? a.info.username : null}, ${isF1 ? a.info.fullname : null}, ${a.info.username}, ${a.info.fullname})`;
+            }
+            await tx`INSERT INTO nste_step_logs (case_id, step_code, action, snapshot, changed_by, changed_by_name)
+                     VALUES (${id}, 'F1', 'open', ${tx.json({ vn: v.vn, trigger: v.trigger })}, ${a.info.username}, ${a.info.fullname})`;
+            return id;
+        });
+        if (!caseId) {
+            const again = await nurse`SELECT case_id FROM nste_cases WHERE vn = ${vn} LIMIT 1`;
+            return { success: true, message: 'เคสนี้เปิดไว้แล้ว', data: { case_id: Number(again[0]?.case_id), existed: true } };
+        }
+        return { success: true, message: 'เปิดเคสแล้ว · แจ้ง Case Manager รับเคส', data: { case_id: caseId, existed: false } };
+    } catch (e) {
+        return serverError(set, 'open', e);
+    }
+};
+
+const caseIdOf = (params: Ctx['params']) => {
+    const id = Number(params?.id);
+    return Number.isInteger(id) && id > 0 ? id : null;
+};
+
+/** Case Manager กดรับเคส (Alert-to-Acknowledge) */
+export const ackNsteCase = async ({ params, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canCm) return fail(set, 403, 'เฉพาะ Case Manager');
+    const id = caseIdOf(params);
+    if (!id) return fail(set, 400, 'ไม่พบเคส');
+    try {
+        const r = await nurse`
+            UPDATE nste_cases SET ack_by = ${a.info.username}, ack_by_name = ${a.info.fullname}, ack_at = now()
+            WHERE case_id = ${id} AND ack_at IS NULL AND status = 'open'
+            RETURNING case_id`;
+        if (!r.length) return fail(set, 409, 'เคสนี้มีผู้รับแล้ว หรือปิดไปแล้ว');
+        await nurse`INSERT INTO nste_step_logs (case_id, step_code, action, changed_by, changed_by_name)
+                    VALUES (${id}, 'F1', 'ack', ${a.info.username}, ${a.info.fullname})`;
+        return { success: true, message: 'รับเคสแล้ว' };
+    } catch (e) {
+        return serverError(set, 'ack', e);
+    }
+};
+
+/** ปิด / ยกเลิก / เปิดเคสอีกครั้ง */
+export const setNsteCaseStatus = async ({ params, body, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canCm) return fail(set, 403, 'เฉพาะ Case Manager');
+    const id = caseIdOf(params);
+    if (!id) return fail(set, 400, 'ไม่พบเคส');
+    const b = (body ?? {}) as { action?: unknown; note?: unknown };
+    const action = String(b.action ?? '');
+    const note = String(b.note ?? '').trim().slice(0, 500) || null;
+    const next = action === 'close' ? 'closed' : action === 'cancel' ? 'cancelled' : action === 'reopen' ? 'open' : null;
+    if (!next) return fail(set, 400, 'คำสั่งไม่ถูกต้อง');
+    if (next === 'cancelled' && !note) return fail(set, 400, 'กรุณาระบุเหตุผลที่ยกเลิกเคส');
+    try {
+        const r = next === 'open'
+            ? await nurse`UPDATE nste_cases SET status = 'open', closed_by = NULL, closed_by_name = NULL, closed_at = NULL, close_note = ${note}
+                          WHERE case_id = ${id} AND status <> 'open' RETURNING case_id`
+            : await nurse`UPDATE nste_cases SET status = ${next}, closed_by = ${a.info.username}, closed_by_name = ${a.info.fullname},
+                                 closed_at = now(), close_note = ${note}
+                          WHERE case_id = ${id} AND status = 'open' RETURNING case_id`;
+        if (!r.length) return fail(set, 409, 'สถานะเคสเปลี่ยนไปแล้ว กรุณาโหลดใหม่');
+        await nurse`INSERT INTO nste_step_logs (case_id, step_code, action, snapshot, changed_by, changed_by_name)
+                    VALUES (${id}, 'F12', ${action}, ${nurse.json({ note })}, ${a.info.username}, ${a.info.fullname})`;
+        return { success: true, message: next === 'open' ? 'เปิดเคสอีกครั้งแล้ว' : next === 'closed' ? 'ปิดเคสแล้ว' : 'ยกเลิกเคสแล้ว' };
+    } catch (e) {
+        return serverError(set, 'status', e);
+    }
+};
+
+interface StepRow {
+    step_code: StepCode; status: StepStatus; started_at: string | null; finished_at: string | null;
+    responsible_name: string | null; delay_code: string | null; delay_note: string | null;
+    data: Record<string, unknown>; version: number; updated_by_name: string | null; updated_at: string | null;
+}
+
+/** ตัวชี้วัดของเคสนี้ (ค่าเป็นนาที/ชั่วโมง/วัน · null = ยังคำนวณไม่ได้ พร้อมบอกว่าขาดอะไร) */
+const caseKpis = (c: { arrive_at: string | null; opened_at: string | null; ack_at: string | null }, steps: Record<string, StepRow>, snap: CaseSnapshot | null) => {
+    const f2 = steps.F2?.data ?? {}, f5 = steps.F5?.data ?? {}, f7 = steps.F7?.data ?? {}, f9 = steps.F9?.data ?? {};
+    const arrive = c.arrive_at;
+    const trop0 = snap?.troponin[0] ?? null;
+    const cagHours = (() => {
+        const m = minutesDiff((f5.dx_at as string) ?? null, (f9.done_at as string) ?? null);
+        return m === null ? null : Math.round(m / 6) / 10;
+    })();
+    const target = f5.cag_target === 'immediate_2h' ? 2 : f5.cag_target === 'early_24h' ? 24 : f5.cag_target === 'within_72h' ? 72 : null;
+    const echoManual = f7.requested_date && f7.done_date
+        ? Math.round((Date.parse(String(f7.done_date)) - Date.parse(String(f7.requested_date))) / 864e5) : null;
+    const echoWait = echoManual ?? snap?.echo.find(e => e.wait_days !== null)?.wait_days ?? null;
+    const tropTimes = snap?.troponin.filter(t => t.value_num !== null) ?? [];
+    return {
+        door_to_ecg_min: { value: minutesDiff(arrive, (f2.ecg_at as string) ?? null), target: 10, missing: f2.ecg_at ? null : 'กรอกเวลาทำ ECG ใน F2' },
+        door_to_trop_min: { value: minutesDiff(arrive, trop0?.report_at ?? null), target: null, missing: trop0?.report_at ? null : 'ยังไม่มีผล Troponin' },
+        alert_to_ack_min: { value: minutesDiff(c.opened_at, c.ack_at), target: null, missing: c.ack_at ? null : 'Case Manager ยังไม่รับเคส' },
+        echo_wait_days: { value: echoWait, target: 5, missing: echoWait === null ? 'ยังไม่มีวันส่ง/วันตรวจ Echo' : null },
+        dx_to_cag_hours: { value: cagHours, target, missing: cagHours === null ? 'ต้องมีเวลาวินิจฉัย (F5) และเวลาทำ CAG (F9)' : null },
+        los_days: { value: snap?.admission?.los_days ?? null, target: null, missing: snap?.admission ? (snap.admission.los_days === null ? 'ยังไม่จำหน่าย' : null) : 'ไม่ได้นอนโรงพยาบาล' },
+        adherence: {
+            troponin_serial: tropTimes.length >= 2,
+            dapt: !!(snap?.meds.aspirin.first_at && snap?.meds.p2y12.first_at),
+            cag_on_time: cagHours !== null && target !== null ? cagHours <= target : null,
+        },
+    };
+};
+
+/** เคสเดียว: ข้อมูลเคส + ทุกขั้น + ข้อมูลจาก HIS + ตัวชี้วัด + สิทธิ์ */
+export const getNsteCase = async ({ params, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canView) return fail(set, 403, 'ไม่มีสิทธิ์ดูข้อมูล NSTE-CARE');
+    const id = caseIdOf(params);
+    if (!id) return fail(set, 400, 'ไม่พบเคส');
+    try {
+        const [c] = await nurse`
+            SELECT case_id, hn, vn, an, TO_CHAR(visit_date, 'YYYY-MM-DD') AS visit_date,
+                   TO_CHAR(arrive_at, 'YYYY-MM-DD HH24:MI') AS arrive_at, entry_point, initial_icd10, trigger_source, status,
+                   opened_by_name, TO_CHAR(opened_at, 'YYYY-MM-DD HH24:MI') AS opened_at,
+                   ack_by_name, TO_CHAR(ack_at, 'YYYY-MM-DD HH24:MI') AS ack_at,
+                   closed_by_name, TO_CHAR(closed_at, 'YYYY-MM-DD HH24:MI') AS closed_at, close_note
+            FROM nste_cases WHERE case_id = ${id}`;
+        if (!c) return fail(set, 404, 'ไม่พบเคส');
+        const rows = await nurse`
+            SELECT step_code, status, TO_CHAR(started_at, 'YYYY-MM-DD HH24:MI') AS started_at,
+                   TO_CHAR(finished_at, 'YYYY-MM-DD HH24:MI') AS finished_at, responsible_name,
+                   delay_code, delay_note, data, version, updated_by_name, TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
+            FROM nste_steps WHERE case_id = ${id}`;
+        const steps: Record<string, StepRow> = {};
+        for (const r of rows) {
+            steps[String(r.step_code)] = {
+                step_code: r.step_code, status: r.status, started_at: r.started_at, finished_at: r.finished_at,
+                responsible_name: clean(r.responsible_name), delay_code: r.delay_code, delay_note: clean(r.delay_note),
+                data: sanitizeData(r.data), version: Number(r.version), updated_by_name: clean(r.updated_by_name), updated_at: r.updated_at,
+            };
+        }
+        let snap: CaseSnapshot | null = null;
+        let hisError: string | null = null;
+        try {
+            snap = await caseSnapshot({ hn: String(c.hn), vn: String(c.vn), an: c.an ? String(c.an) : null, visit_date: String(c.visit_date) });
+        } catch (e) {
+            console.error('NSTE HIS snapshot error:', e);
+            hisError = 'ดึงข้อมูลจาก HIS ไม่สำเร็จ แสดงเฉพาะข้อมูลที่บันทึกไว้';
+        }
+        return {
+            success: true,
+            data: {
+                case: { ...c, case_id: Number(c.case_id), opened_by_name: clean(c.opened_by_name), ack_by_name: clean(c.ack_by_name),
+                        closed_by_name: clean(c.closed_by_name), close_note: clean(c.close_note) },
+                steps, his: snap, his_error: hisError,
+                kpis: caseKpis(c as { arrive_at: string | null; opened_at: string | null; ack_at: string | null }, steps, snap),
+                can: {
+                    nurse: a.canNurse, cm: a.canCm,
+                    steps: Object.fromEntries(STEP_CODES.map(code => [code, canWriteStep(a, code)])),
+                },
+            },
+        };
+    } catch (e) {
+        return serverError(set, 'get', e);
+    }
+};
+
+/** ข้อความใน data ผ่าน sanitize ก่อนส่งออก (ช่องตัวเลือกเป็นค่าในรายการอยู่แล้ว) */
+const sanitizeData = (d: unknown): Record<string, unknown> => {
+    if (!d || typeof d !== 'object') return {};
+    return Object.fromEntries(Object.entries(d as Record<string, unknown>).map(([k, v]) => [k, typeof v === 'string' ? clean(v) : v]));
+};
+
+/** บันทึกขั้นตอน — ตรวจสิทธิ์ตามขั้น ตรวจข้อมูลตามนิยาม และกันเขียนทับด้วย version */
+export const saveNsteStep = async ({ params, body, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a) return fail(set, 401, 'ไม่พบข้อมูลผู้ใช้');
+    const id = caseIdOf(params);
+    const code = params?.code;
+    if (!id || !isStepCode(code)) return fail(set, 400, 'ไม่พบขั้นตอน');
+    if (!canWriteStep(a, code)) return fail(set, 403, STEP_WRITER[code] === 'cm' ? 'ขั้นนี้บันทึกได้เฉพาะ Case Manager' : 'ไม่มีสิทธิ์บันทึก');
+
+    const b = (body ?? {}) as Record<string, unknown>;
+    const status = String(b.status ?? '');
+    if (!(STEP_STATUS as readonly string[]).includes(status)) return fail(set, 400, 'สถานะไม่ถูกต้อง');
+    const time = (v: unknown, label: string): string | null | Error => {
+        if (v === null || v === undefined || v === '') return null;
+        if (typeof v !== 'string' || !DT.test(v)) return new Error(`${label}: รูปแบบวันเวลาไม่ถูกต้อง`);
+        return v.replace('T', ' ').slice(0, 16);
+    };
+    let startedAt = time(b.started_at, 'เวลาเริ่ม');
+    let finishedAt = time(b.finished_at, 'เวลาเสร็จ');
+    if (startedAt instanceof Error) return fail(set, 400, startedAt.message);
+    if (finishedAt instanceof Error) return fail(set, 400, finishedAt.message);
+    const now = nowLocal();
+    if ((startedAt && startedAt > now) || (finishedAt && finishedAt > now)) return fail(set, 400, 'เวลาต้องไม่เกินเวลาปัจจุบัน');
+    if (status === 'in_progress' && !startedAt) startedAt = now;
+    if (status === 'done' && !finishedAt) finishedAt = now;
+    if (startedAt && finishedAt && finishedAt < startedAt) return fail(set, 400, 'เวลาเสร็จต้องไม่ก่อนเวลาเริ่ม');
+
+    const delay = b.delay_code ? String(b.delay_code) : null;
+    if (delay && !DELAY_CODES[delay]) return fail(set, 400, 'รหัสสาเหตุความล่าช้าไม่ถูกต้อง');
+    const delayNote = String(b.delay_note ?? '').trim().slice(0, 300) || null;
+    if (delay === 'D99' && !delayNote) return fail(set, 400, 'D99 ต้องระบุสาเหตุ');
+    if (status === 'cancelled' && !delayNote && !delay) return fail(set, 400, 'ยกเลิกขั้นนี้ต้องระบุเหตุผล (รหัสล่าช้าหรือหมายเหตุ)');
+
+    const data = cleanStepData(code, b.data);
+    if (data instanceof Error) return fail(set, 400, data.message);
+    const version = Number(b.version);
+
+    try {
+        const result = await nurse.begin(async tx => {
+            const [cur] = await tx`
+                SELECT s.*, c.status AS case_status FROM nste_steps s JOIN nste_cases c ON c.case_id = s.case_id
+                WHERE s.case_id = ${id} AND s.step_code = ${code} FOR UPDATE OF s`;
+            if (!cur) return { err: 404, msg: 'ไม่พบเคสหรือขั้นตอน' } as const;
+            if (cur.case_status !== 'open' && !a.isAdmin) return { err: 409, msg: 'เคสปิดแล้ว ต้องเปิดเคสอีกครั้งก่อนแก้ไข' } as const;
+            if (Number.isFinite(version) && Number(cur.version) !== version) {
+                return { err: 409, msg: `มีผู้แก้ไขขั้นนี้ก่อนหน้า (${cur.updated_by_name ?? ''}) กรุณาโหลดใหม่` } as const;
+            }
+            await tx`INSERT INTO nste_step_logs (case_id, step_code, action, snapshot, changed_by, changed_by_name)
+                     VALUES (${id}, ${code}, 'update', ${tx.json({
+                         status: cur.status, started_at: cur.started_at, finished_at: cur.finished_at, responsible: cur.responsible,
+                         delay_code: cur.delay_code, delay_note: cur.delay_note, data: cur.data, version: cur.version,
+                     } as never)}, ${a.info.username}, ${a.info.fullname})`;
+            const [u] = await tx`
+                UPDATE nste_steps SET status = ${status}, started_at = ${startedAt}, finished_at = ${finishedAt},
+                       responsible = ${a.info.username}, responsible_name = ${a.info.fullname},
+                       delay_code = ${delay}, delay_note = ${delayNote}, data = ${tx.json(data as never)},
+                       version = version + 1, updated_by = ${a.info.username}, updated_by_name = ${a.info.fullname}, updated_at = now()
+                WHERE case_id = ${id} AND step_code = ${code}
+                RETURNING version`;
+            return { version: Number(u.version) } as const;
+        });
+        const r = result as { err?: number; msg?: string; version?: number };
+        if (r.err) return fail(set, r.err, r.msg ?? 'บันทึกไม่สำเร็จ');
+        return { success: true, message: `บันทึก ${code} แล้ว`, data: { version: r.version } };
+    } catch (e) {
+        return serverError(set, 'save step', e);
+    }
+};

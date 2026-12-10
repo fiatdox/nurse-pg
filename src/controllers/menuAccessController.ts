@@ -2,6 +2,7 @@ import { Context } from 'elysia';
 import { nurse } from '../db';
 import { isAdmin } from './systemSettingsController';
 import { resolveGroups, GROUP_KEYS, GROUP_LABEL, type StaffGroup } from '../utils/userGroup';
+import { tasksOf } from '../utils/specialTask';
 
 /**
  * สิทธิ์การมองเห็นเมนู
@@ -55,6 +56,8 @@ export const getMyMenuAccess = async ({ user, set }: Context & { user?: unknown 
                 groups: info.groups,
                 group_labels: info.groups.map(g => GROUP_LABEL[g]),
                 is_admin: info.isAdmin,
+                /* งานเฉพาะกิจที่ผู้ดูแลระบบมอบให้คนนี้ (เช่น Case Manager) — เมนูของงานนั้นเห็นได้แม้อยู่กลุ่มอื่น */
+                tasks: await tasksOf(info.username),
                 overrides,
             },
         };

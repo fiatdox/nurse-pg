@@ -10,6 +10,7 @@ import { systemRoutes } from "./routes/systemRoutes";
 import { staffRoutes } from "./routes/staffRoutes";
 import { nutritionRoutes } from "./routes/nutritionRoutes";
 import { bloodSnackRoutes } from "./routes/bloodSnackRoutes";
+import { nsteRoutes, specialTaskRoutes } from "./routes/nsteRoutes";
 import { nurseRoutes } from "./routes/nurseRoutes";
 import { patientRoutes } from "./routes/patientRoutes";
 import { dashboardRoutes } from "./routes/dashboardRoutes";
@@ -75,6 +76,8 @@ const app = new Elysia()
   .use(staffRoutes)
   .use(nutritionRoutes)
   .use(bloodSnackRoutes)
+  .use(nsteRoutes)
+  .use(specialTaskRoutes)
   .use(nurseRoutes)
   .use(patientRoutes)
   .use(dashboardRoutes)
