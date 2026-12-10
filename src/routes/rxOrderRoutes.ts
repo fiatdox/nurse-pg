@@ -207,8 +207,8 @@ export const rxOrderRoutes = new Elysia({ prefix: '/api/v1/rx' })
     })
 
     .post('/orders/:id/reject', rejectRxOrder, {
-        body: t.Object({ category: t.String(), reason: t.Optional(t.String()), his_cancelled: t.Optional(t.Boolean()) }),
-        detail: { summary: 'ส่งใบกลับให้หอแก้ไข (ตั้งแต่ส่งมาจนจัดยาเสร็จ) · category = รหัสกลุ่มเหตุผล (GET /reject-categories) · reason = ข้อความเพิ่มเติม (บังคับเมื่อกลุ่มตั้ง require_note) · คีย์ลง HIS แล้ว (completed/prepared) ต้องส่ง his_cancelled = true' },
+        body: t.Object({ category: t.String(), reason: t.Optional(t.String()) }),
+        detail: { summary: 'ส่งใบกลับให้หอแก้ไข (ตั้งแต่ส่งมาจนจัดยาเสร็จ) · category = รหัสกลุ่มเหตุผล (GET /reject-categories) · reason = ข้อความเพิ่มเติม (บังคับเมื่อกลุ่มตั้ง require_note)' },
     })
 
     .post('/orders/:id/edit-hn', editRxOrderHn, {
