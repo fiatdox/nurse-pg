@@ -1,8 +1,19 @@
 import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
-import { roundUpMoney } from '../utils/money';
 import { NPO_FOOD_TYPE_ID } from './foodItemController';
 import type { VendorContext } from '../middlewares/vendorMiddleware';
+import { dailyBills, byContract, byDay, byMonth, grandTotal, wardMeals, snackBills, snackByContract, snackTotal } from '../utils/foodBilling';
+import { roundUpMoney } from '../utils/money';
+
+/** ช่วงสัญญารวมของบริษัท (ต้นสุด–ปลายสุด · null = ยังไม่กำหนดวันสิ้นสุด) ให้หน้าจอจำกัดวันที่เลือกได้ */
+const contractWindow = async (vendorId: number) => {
+    const [r] = await nurse`
+        SELECT TO_CHAR(MIN(effective_from), 'YYYY-MM-DD') AS date_from
+             , CASE WHEN BOOL_OR(effective_to IS NULL) THEN NULL ELSE TO_CHAR(MAX(effective_to), 'YYYY-MM-DD') END AS date_to
+             , COUNT(*)::int AS n
+        FROM food_type_prices WHERE vendor_id = ${vendorId}`;
+    return r && Number(r.n) > 0 ? { date_from: r.date_from as string, date_to: (r.date_to as string | null) ?? null } : null;
+};
 
 /**
  * รายงานสำหรับบริษัทผู้รับจ้างทำอาหาร
@@ -75,107 +86,41 @@ export const vendorSummary = async (
     if (vendor.food_type_ids.length === 0) {
         return {
             success: true,
-            data: { date1, date2, rows: [], total_amount: 0, total_meals: 0, pending_meals: 0, unpriced_meals: 0 },
+            data: { date1, date2, contract_window: null, rows: [], days: [], months: [], wards: [], total_amount: 0, total_meals: 0, pending_meals: 0, full_days: 0, remainder_meals: 0, unpriced_meals: 0 },
         };
     }
 
     try {
-        const rows = await nurse`
-            WITH daily AS (
-                SELECT fi.food_type_id, fo.order_date
-                     , COUNT(*) FILTER (WHERE fo.recieve_order_status = 'Y')::int              AS meals
-                     , COUNT(*) FILTER (WHERE fo.recieve_order_status IS DISTINCT FROM 'Y')::int AS pending_meals
-                FROM food_orders fo
-                JOIN food_items fi ON fi.food_item_id = fo.food_item_id
-                WHERE fo.order_date BETWEEN ${date1} AND ${date2}
-                  AND fo.cancelled_at IS NULL
-                  AND fi.food_type_id <> ${NPO_FOOD_TYPE_ID}
-                  -- กรองด้วยประเภทของบริษัทนี้เท่านั้น ค่ามาจาก token ไม่ใช่จาก client
-                  AND fi.food_type_id IN ${nurse(vendor.food_type_ids)}
-                GROUP BY 1, 2
-            )
-            SELECT
-                 d.food_type_id
-                ,ft.food_type_name
-                ,p.price_per_day
-                ,p.meals_per_day
-                ,TO_CHAR(p.effective_from, 'YYYY-MM-DD') AS effective_from
-                ,TO_CHAR(p.effective_to,   'YYYY-MM-DD') AS effective_to
-                ,p.contract_note
-                ,SUM(d.meals)::int         AS meals
-                ,SUM(d.pending_meals)::int AS pending_meals
-                ,TO_CHAR(MIN(d.order_date), 'YYYY-MM-DD') AS first_date
-                ,TO_CHAR(MAX(d.order_date), 'YYYY-MM-DD') AS last_date
-            FROM daily d
-            LEFT JOIN food_types ft ON ft.food_type_id = d.food_type_id
-            /*
-              จับคู่ราคาเฉพาะสัญญาที่เป็นของบริษัทนี้
-
-              ถ้าไม่กรอง vendor_id ตอนสัญญาเปลี่ยนมือหลังประกวดราคารอบใหม่
-              บริษัทเดิมจะถูกคิดเงินในช่วงที่เป็นของเจ้าใหม่ด้วย และคิดด้วยราคาของเจ้าใหม่
-              ผิดทั้งเจ้าของยอดและตัวเลข โดยไม่มีอะไรเตือน
-            */
-            LEFT JOIN LATERAL (
-                SELECT fp.price_per_day, fp.meals_per_day, fp.effective_from,
-                       fp.effective_to, fp.contract_note
-                FROM food_type_prices fp
-                WHERE fp.food_type_id = d.food_type_id
-                  AND fp.vendor_id = ${vendor!.vendor_id}
-                  AND fp.effective_from <= d.order_date
-                  AND (fp.effective_to IS NULL OR fp.effective_to >= d.order_date)
-                ORDER BY fp.effective_from DESC
-                LIMIT 1
-            ) p ON TRUE
-            GROUP BY d.food_type_id, ft.food_type_name, p.price_per_day, p.meals_per_day,
-                     p.effective_from, p.effective_to, p.contract_note
-            ORDER BY d.food_type_id, effective_from`;
-
-        const data = rows.map(r => {
-            const meals = Number(r.meals);
-            const priceDay = r.price_per_day === null ? null : Number(r.price_per_day);
-            const perDay = r.meals_per_day === null ? null : Number(r.meals_per_day);
-            const hasPrice = priceDay !== null && perDay !== null && perDay > 0;
-
-            // แยกวันเต็มกับเศษมื้อให้เห็น เพราะสองส่วนนี้คิดคนละราคาตามสัญญา
-            const fullDays = hasPrice ? Math.floor(meals / perDay!) : 0;
-            const remainder = hasPrice ? meals % perDay! : 0;
-            const pricePerMeal = hasPrice ? roundUpMoney(priceDay! / perDay!) : null;
-            const dayAmount = hasPrice ? roundUpMoney(fullDays * priceDay!) : null;
-            const remainderAmount = hasPrice ? roundUpMoney(remainder * pricePerMeal!) : null;
-
-            return {
-                food_type_id: Number(r.food_type_id),
-                food_type_name: String(sanitizeHTML(r.food_type_name ?? '') ?? '') || 'ไม่ระบุประเภท',
-                contract_note: r.contract_note ? sanitizeHTML(r.contract_note) : null,
-                effective_from: r.effective_from,
-                effective_to: r.effective_to,
-                first_date: r.first_date,
-                last_date: r.last_date,
-                meals,
-                pending_meals: Number(r.pending_meals),
-                price_per_day: priceDay,
-                meals_per_day: perDay,
-                price_per_meal: pricePerMeal,
-                full_days: fullDays,
-                remainder_meals: remainder,
-                day_amount: dayAmount,
-                remainder_amount: remainderAmount,
-                amount: hasPrice ? roundUpMoney(dayAmount! + remainderAmount!) : null,
-                has_price: hasPrice,
-            };
-        });
-
+        /*
+          ประมวลผลได้เฉพาะวันที่อยู่ในสัญญาของบริษัทนี้ (dailyBills ตัดวันที่ไม่มีสัญญาครอบคลุมทิ้ง)
+          เงินคิดรายวัน × ประเภท ด้วยกติกาเดียวกับหน้าคิดเงินของโรงพยาบาล (utils/foodBilling)
+        */
+        const scope = { vendor_id: vendor.vendor_id, food_type_ids: vendor.food_type_ids };
+        const [daily, wards, snackDays] = await Promise.all([dailyBills(date1, date2, scope), wardMeals(date1, date2, scope), snackBills(date1, date2, scope)]);
+        const total = grandTotal(daily);
+        /* ค่าของว่างผู้บริจาคโลหิต (ถ้าบริษัทผูกประเภทนี้ไว้): จำนวนชุด × ราคาต่อชุดตามสัญญาของบริษัท */
+        const snackContracts = snackByContract(snackDays);
+        const snack = snackTotal(snackContracts);
         return {
             success: true,
             data: {
                 date1,
                 date2,
-                rows: data,
-                total_meals: data.reduce((s, r) => s + r.meals, 0),
-                total_amount: roundUpMoney(data.reduce((s, r) => s + (r.amount ?? 0), 0)),
-                pending_meals: data.reduce((s, r) => s + r.pending_meals, 0),
-                // มื้อที่ยังตั้งราคาไม่ได้ ต้องเห็น ไม่ใช่หายไปจากยอดเงียบๆ
-                unpriced_meals: data.filter(r => !r.has_price).reduce((s, r) => s + r.meals, 0),
+                contract_window: await contractWindow(vendor.vendor_id),
+                rows: byContract(daily),
+                days: byDay(daily),
+                months: byMonth(daily),
+                wards,
+                snacks: { by_contract: snackContracts, days: snackDays, total: snack },
+                total_meals: total.meals,
+                total_amount: total.amount,
+                snack_amount: snack.amount,
+                grand_amount: roundUpMoney(total.amount + snack.amount),
+                pending_meals: total.pending_meals,
+                full_days: total.full_days,
+                remainder_meals: total.remainder_meals,
+                // ช่วงที่บริษัทเห็นมีสัญญาครอบคลุมทุกวันอยู่แล้ว จึงไม่มีมื้อที่ "ยังไม่มีราคา"
+                unpriced_meals: total.unpriced_meals,
             },
         };
     } catch (error) {
@@ -224,6 +169,12 @@ export const vendorDaily = async (
               AND fo.cancelled_at IS NULL
               AND fi.food_type_id <> ${NPO_FOOD_TYPE_ID}
               AND fi.food_type_id IN ${nurse(vendor.food_type_ids)}
+              -- เฉพาะวันที่มีสัญญาของบริษัทนี้ครอบคลุมประเภทนั้น (ประมวลผลได้แค่ช่วงสัญญา)
+              AND EXISTS (
+                  SELECT 1 FROM food_type_prices fp
+                  WHERE fp.vendor_id = ${vendor.vendor_id} AND fp.food_type_id = fi.food_type_id
+                    AND fp.effective_from <= fo.order_date
+                    AND (fp.effective_to IS NULL OR fp.effective_to >= fo.order_date))
             GROUP BY 1, 2, 3, 4, 5
             ORDER BY order_date, fi.food_type_id, fo.meal`;
 

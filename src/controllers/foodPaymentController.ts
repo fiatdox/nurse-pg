@@ -2,14 +2,16 @@ import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import { roundUpMoney } from '../utils/money';
 import { NPO_FOOD_TYPE_ID } from './foodItemController';
+import { dailyBills, byContract, byDay, byMonth, grandTotal, wardMeals, snackBills, snackByContract, snackTotal, setTypeIds } from '../utils/foodBilling';
 
 /**
  * ยอดเงินที่ต้องจ่ายบริษัทผู้รับจ้างทำอาหาร
  *
- * กติกาการคิดเงินตามที่โรงพยาบาลกำหนด:
- *   ครบ meals_per_day มื้อ (ปกติ 3) = หนึ่งวันเต็ม จ่ายเต็มราคาต่อวัน
- *   มื้อที่เหลือไม่ครบวัน จ่ายตามสัดส่วน = ราคาต่อวัน ÷ จำนวนมื้อต่อวัน
- *   เช่น 5 มื้อ ราคา 140 บาท/วัน = 140 + (2 × 46.67) = 233.34 บาท
+ * กติกาการคิดเงิน (utils/foodBilling — ตัวเดียวกับรายงานของบริษัท):
+ *   คิดรายวัน × ประเภทอาหาร รวมทุกหอ: มื้อที่รับแล้ว ÷ meals_per_day (ปกติ 3)
+ *   ส่วนที่ครบ = วันเต็ม × ราคาต่อวันตามสัญญา · เศษ = มื้อละ ราคาต่อวัน ÷ จำนวนมื้อต่อวัน
+ *   เช่น วันหนึ่งรับสามัญ 5 มื้อ ราคา 140 บาท/วัน = 140 + (2 × 46.67) = 233.34 บาท
+ *   ยอดรายเดือน = ผลรวมยอดรายวัน
  *
  * ทุกจำนวนเงินปัดเศษขึ้นสองตำแหน่งด้วย roundUpMoney ตัวเดียวกับทั้งระบบ
  *
@@ -105,82 +107,34 @@ export const getFoodPivotData = async (
           คนอ่านจะแยกไม่ออกว่า "ไม่มีใครสั่ง" กับ "ระบบไม่ได้นับให้"
           ช่องที่เป็นศูนย์คือข้อมูล ไม่ใช่ช่องว่างเปล่า
         */
+        // ไม่เอาประเภทที่คิดเป็นชุด (ของว่างผู้บริจาคโลหิต) — ไม่ได้สั่งผ่านหอผู้ป่วย
+        const setIds = await setTypeIds();
         const types = await nurse`
             SELECT food_type_id, food_type_name
             FROM food_types
             WHERE food_type_id <> ${NPO_FOOD_TYPE_ID} AND is_active
+              ${setIds.length ? nurse`AND food_type_id NOT IN ${nurse(setIds)}` : nurse``}
             ORDER BY food_type_id`;
 
         /*
-          สรุปค่าใช้จ่ายท้ายตาราง
-
-          สูตร: จำนวนถาด × ราคาต่อวัน ÷ จำนวนมื้อต่อวัน
-          คูณก่อนหารแล้วค่อยปัดเศษครั้งเดียวตอนท้าย ไม่ปัดราคาต่อมื้อก่อน
-          เพราะ 27 ถาด ราคา 140 ควรได้ 1,260.00 พอดี
-          ถ้าปัด 140÷3 เป็น 46.67 ก่อนแล้วค่อยคูณ จะได้ 1,260.09 ซึ่งเกินมาจากการปัดเศษล้วนๆ
-
-          แยกตามสัญญาด้วย เพราะช่วงที่เลือกอาจคาบเกี่ยวสองสัญญาซึ่งคนละราคา
-
-          นับเฉพาะมื้อที่งานโภชนาการรับมอบแล้ว ยอดตรงนี้จึงน้อยกว่ายอดในตารางข้างบน
-          ซึ่งเป็นยอดที่หอผู้ป่วยสั่ง ส่วนต่างคือ pending_meals ที่ส่งไปให้หน้าจอแสดงคู่กันเสมอ
+          สรุปค่าใช้จ่ายท้ายตาราง — คิดด้วยกติกาเดียวกับหน้าคิดเงิน (utils/foodBilling: รายวัน × ประเภท)
+          ตารางไขว้ด้านบนเป็นจำนวนถาด (รวมที่ยังไม่รับ) ส่วนเงินนับเฉพาะมื้อที่รับมอบแล้ว
         */
-        const costRows = await nurse`
-            WITH daily AS (
-                SELECT fi.food_type_id, fo.order_date
-                     , COUNT(*) FILTER (WHERE fo.recieve_order_status = 'Y')::int              AS meals
-                     , COUNT(*) FILTER (WHERE fo.recieve_order_status IS DISTINCT FROM 'Y')::int AS pending_meals
-                FROM food_orders fo
-                LEFT JOIN food_items fi ON fi.food_item_id = fo.food_item_id
-                WHERE fo.order_date BETWEEN ${date1} AND ${date2}
-                  AND fo.cancelled_at IS NULL
-                  AND COALESCE(fi.food_type_id, 0) <> ${NPO_FOOD_TYPE_ID}
-                GROUP BY 1, 2
-            )
-            SELECT
-                 d.food_type_id
-                ,ft.food_type_name
-                ,p.price_per_day
-                ,p.meals_per_day
-                ,TO_CHAR(p.effective_from, 'YYYY-MM-DD') AS effective_from
-                ,TO_CHAR(p.effective_to,   'YYYY-MM-DD') AS effective_to
-                ,p.contract_note
-                ,SUM(d.meals)::int         AS meals
-                ,SUM(d.pending_meals)::int AS pending_meals
-            FROM daily d
-            LEFT JOIN food_types ft ON ft.food_type_id = d.food_type_id
-            LEFT JOIN LATERAL (
-                SELECT fp.price_per_day, fp.meals_per_day, fp.effective_from, fp.effective_to, fp.contract_note
-                FROM food_type_prices fp
-                WHERE fp.food_type_id = d.food_type_id
-                  AND fp.effective_from <= d.order_date
-                  AND (fp.effective_to IS NULL OR fp.effective_to >= d.order_date)
-                ORDER BY fp.effective_from DESC
-                LIMIT 1
-            ) p ON TRUE
-            GROUP BY d.food_type_id, ft.food_type_name, p.price_per_day, p.meals_per_day,
-                     p.effective_from, p.effective_to, p.contract_note
-            ORDER BY d.food_type_id, effective_from`;
-
-        const cost = costRows.map(r => {
-            const meals = Number(r.meals);
-            const pendingMeals = Number(r.pending_meals);
-            const priceDay = r.price_per_day === null ? null : Number(r.price_per_day);
-            const perDay = r.meals_per_day === null ? null : Number(r.meals_per_day);
-            const hasPrice = priceDay !== null && perDay !== null && perDay > 0;
-            return {
-                food_type_id: r.food_type_id,
-                food_type_name: String(sanitizeHTML(r.food_type_name ?? '') ?? '') || 'ไม่ระบุประเภท',
-                meals,
-                pending_meals: pendingMeals,
-                price_per_day: priceDay,
-                meals_per_day: perDay,
-                effective_from: r.effective_from,
-                effective_to: r.effective_to,
-                contract_note: r.contract_note ? sanitizeHTML(r.contract_note) : null,
-                amount: hasPrice ? roundUpMoney((meals * priceDay!) / perDay!) : null,
-                has_price: hasPrice,
-            };
-        });
+        const cost = byContract(await dailyBills(date1, date2)).map(c => ({
+            food_type_id: c.food_type_id,
+            food_type_name: c.food_type_name,
+            meals: c.meals,
+            pending_meals: c.pending_meals,
+            price_per_day: c.price_per_day,
+            meals_per_day: c.meals_per_day,
+            effective_from: c.effective_from,
+            effective_to: c.effective_to,
+            contract_note: c.contract_note,
+            full_days: c.full_days,
+            remainder_meals: c.remainder_meals,
+            amount: c.has_price ? c.amount : null,
+            has_price: c.has_price,
+        }));
 
         return {
             success: true,
@@ -297,76 +251,51 @@ export const getFoodPaymentSummary = async (
                      pr.effective_from, pr.effective_to, pr.contract_note
             ORDER BY ward_name, ft.food_type_name, effective_from`;
 
-        const data = rows.map(r => {
-            // meals = รับมอบแล้ว คิดเงินได้ / pendingMeals = สั่งแล้วยังไม่รับ ยังไม่คิดเงิน
-            const meals = Number(r.meals);
-            const pendingMeals = Number(r.pending_meals);
-            const priceDay = r.price_per_day === null ? null : Number(r.price_per_day);
-            const perDay = r.meals_per_day === null ? null : Number(r.meals_per_day);
+        /*
+          ตารางหอ × ประเภท เป็น "จำนวนมื้อ" อย่างเดียว
 
-            /*
-              งดอาหารไม่คิดเงิน แต่ยังต้องอยู่ในรายงาน
+          เงินคิดรายวัน × ประเภท รวมทุกหอ (utils/foodBilling) — ถ้าคิดเงินแยกรายหอ
+          เศษมื้อของแต่ละหอจะถูกปัดแยกกัน ผลรวมรายหอจะไม่เท่ายอดที่ต้องจ่ายจริง
+        */
+        const data = rows.map(r => ({
+            ward: r.ward,
+            ward_name: sanitizeHTML(r.ward_name),
+            food_type_id: r.food_type_id,
+            food_type_name: String(sanitizeHTML(r.food_type_name ?? '') ?? '') || 'ไม่ระบุประเภท',
+            contract_note: r.contract_note ? sanitizeHTML(r.contract_note) : null,
+            effective_from: r.effective_from,
+            effective_to: r.effective_to,
+            first_date: r.first_date,
+            last_date: r.last_date,
+            meals: Number(r.meals),
+            pending_meals: Number(r.pending_meals),
+            // งดอาหารอยู่ในรายงานให้เห็นว่าสั่งงด ไม่ใช่ลืมสั่ง แต่ไม่คิดเงิน
+            billable: r.food_type_id !== NPO_FOOD_TYPE_ID,
+            has_price: r.food_type_id === NPO_FOOD_TYPE_ID || r.price_per_day !== null,
+        }));
 
-              รายการนี้ถูกสั่งไว้เพื่อให้ครัวและหอผู้ป่วยรู้ว่าเตียงนี้งดอาหาร
-              ไม่ใช่ลืมสั่ง ถ้าตัดออกจากรายงานไปเลย เวลาไล่ตรวจว่าทำไมยอดมื้อ
-              ไม่ตรงกับจำนวนผู้ป่วย จะหาคำอธิบายไม่เจอ
-              จึงแสดงไว้แต่ไม่นับเป็นเงิน และไม่นับเป็นรายการที่ "ยังไม่ตั้งราคา"
-            */
-            const billable = r.food_type_id !== NPO_FOOD_TYPE_ID;
-            const hasPrice = billable && priceDay !== null && perDay !== null && perDay > 0;
-
-            // ครบวันเท่าไหร่ เหลือเศษกี่มื้อ — แยกให้เห็นเพราะสองส่วนนี้คิดคนละราคา
-            const fullDays = hasPrice ? Math.floor(meals / perDay!) : 0;
-            const remainder = hasPrice ? meals % perDay! : 0;
-            const pricePerMeal = hasPrice ? roundUpMoney(priceDay! / perDay!) : null;
-
-            const dayAmount = hasPrice ? roundUpMoney(fullDays * priceDay!) : null;
-            const remainderAmount = hasPrice ? roundUpMoney(remainder * pricePerMeal!) : null;
-
-            return {
-                ward: r.ward,
-                ward_name: sanitizeHTML(r.ward_name),
-                food_type_id: r.food_type_id,
-                food_type_name: String(sanitizeHTML(r.food_type_name ?? '') ?? '') || 'ไม่ระบุประเภท',
-                contract_note: r.contract_note ? sanitizeHTML(r.contract_note) : null,
-                effective_from: r.effective_from,
-                effective_to: r.effective_to,
-                first_date: r.first_date,
-                last_date: r.last_date,
-                meals,
-                pending_meals: pendingMeals,
-                meals_per_day: billable ? perDay : null,
-                price_per_day: billable ? priceDay : null,
-                price_per_meal: pricePerMeal,
-                full_days: fullDays,
-                remainder_meals: remainder,
-                day_amount: dayAmount,
-                remainder_amount: remainderAmount,
-                // งดอาหารได้ 0 ไม่ใช่ null เพราะ "ไม่คิดเงิน" ต่างจาก "คิดไม่ได้เพราะยังไม่ตั้งราคา"
-                amount: billable ? (hasPrice ? roundUpMoney(dayAmount! + remainderAmount!) : null) : 0,
-                has_price: hasPrice,
-                billable,
-            };
-        });
-
-        // สรุปรายประเภท สำหรับใบเบิกที่แยกตามรายการสัญญา
-        const byType = new Map<string, { name: string, meals: number, pending_meals: number, full_days: number, remainder_meals: number, amount: number, has_price: boolean, billable: boolean }>();
-        for (const r of data) {
-            const key = r.food_type_name;
-            const cur = byType.get(key) ?? { name: key, meals: 0, pending_meals: 0, full_days: 0, remainder_meals: 0, amount: 0, has_price: true, billable: r.billable };
-            cur.meals += r.meals;
-            cur.pending_meals += r.pending_meals;
-            cur.full_days += r.full_days;
-            cur.remainder_meals += r.remainder_meals;
-            cur.amount += r.amount ?? 0;
-            if (!r.has_price && r.billable) cur.has_price = false;
-            byType.set(key, cur);
-        }
-
-        // เฉพาะรายการที่ต้องคิดเงินแต่คิดไม่ได้ งดอาหารไม่นับเป็นปัญหา
-        const unpriced = data.filter(r => r.billable && !r.has_price);
+        const daily = await dailyBills(date1, date2);
+        const contracts = byContract(daily);
+        const total = grandTotal(daily);
         const npoRows = data.filter(r => !r.billable);
-        const billableRows = data.filter(r => r.billable);
+        const unpricedContracts = contracts.filter(c => !c.has_price);
+        /* ค่าของว่างผู้บริจาคโลหิต: จำนวนชุด × ราคาต่อชุดตามสัญญา (นักเทคนิคการแพทย์ลงรายวัน) */
+        const snackDays = await snackBills(date1, date2);
+        const snackContracts = snackByContract(snackDays);
+        const snack = snackTotal(snackContracts);
+
+        // สรุปรายประเภท (รวมทุกสัญญาของประเภทนั้น) สำหรับใบเบิก
+        const byType = new Map<string, { name: string; meals: number; pending_meals: number; full_days: number; remainder_meals: number; amount: number; has_price: boolean; billable: boolean }>();
+        for (const c of contracts) {
+            const cur = byType.get(c.food_type_name) ?? { name: c.food_type_name, meals: 0, pending_meals: 0, full_days: 0, remainder_meals: 0, amount: 0, has_price: true, billable: true };
+            cur.meals += c.meals;
+            cur.pending_meals += c.pending_meals;
+            cur.full_days += c.full_days;
+            cur.remainder_meals += c.remainder_meals;
+            cur.amount += c.amount;
+            if (!c.has_price) cur.has_price = false;
+            byType.set(c.food_type_name, cur);
+        }
 
         return {
             success: true,
@@ -374,33 +303,41 @@ export const getFoodPaymentSummary = async (
                 date1,
                 date2,
                 rows: data,
+                by_contract: contracts,
+                days: byDay(daily),
+                months: byMonth(daily),
+                // ตึก × วัน × ประเภท (จำนวนมื้อ) สำหรับรายงานตามตึก
+                ward_days: await wardMeals(date1, date2),
+                snacks: { by_contract: snackContracts, days: snackDays, total: snack },
                 by_type: [...byType.values()]
                     .map(t => ({ ...t, amount: roundUpMoney(t.amount) }))
                     .sort((a, b) => b.amount - a.amount),
                 summary: {
                     wards: new Set(data.map(r => r.ward)).size,
                     // นับเฉพาะมื้อที่คิดเงิน ไม่งั้นจำนวนมื้อกับยอดเงินจะอธิบายกันไม่ได้
-                    meals: billableRows.reduce((s, r) => s + r.meals, 0),
-                    full_days: billableRows.reduce((s, r) => s + r.full_days, 0),
-                    remainder_meals: billableRows.reduce((s, r) => s + r.remainder_meals, 0),
-                    amount: roundUpMoney(billableRows.reduce((s, r) => s + (r.amount ?? 0), 0)),
+                    meals: total.meals,
+                    full_days: total.full_days,
+                    remainder_meals: total.remainder_meals,
+                    amount: total.amount,
+                    // ค่าของว่าง (ชุด) แยกจากค่าอาหาร · ยอดที่ต้องจ่ายทั้งสิ้น = ค่าอาหาร + ค่าของว่าง
+                    snack_quantity: snack.quantity,
+                    snack_amount: snack.amount,
+                    snack_unpriced_quantity: snack.unpriced_quantity,
+                    grand_amount: roundUpMoney(total.amount + snack.amount),
                     // แสดงแยกไว้ให้เห็นว่ามีการสั่งงดอาหารกี่มื้อ แต่ไม่เข้ายอดเงิน
                     npo_meals: npoRows.reduce((s, r) => s + r.meals, 0),
                     /*
-                      มื้อที่สั่งแล้วแต่งานโภชนาการยังไม่กดรับ
-
-                      ยังไม่เข้ายอดเงินเพราะยังไม่มีหลักฐานว่ารับมอบของแล้ว
-                      แต่ต้องเห็นคู่กับยอดที่จ่ายเสมอ ไม่งั้นเวลายอดเป็นศูนย์
-                      คนใช้จะคิดว่าระบบพัง ทั้งที่แค่ยังไม่มีใครไปกดรับ
+                      มื้อที่สั่งแล้วแต่งานโภชนาการยังไม่กดรับ — ยังไม่เข้ายอดเงิน
+                      แต่ต้องเห็นคู่กับยอดที่จ่ายเสมอ ไม่งั้นเวลายอดเป็นศูนย์คนใช้จะคิดว่าระบบพัง
                     */
-                    pending_meals: billableRows.reduce((s, r) => s + r.pending_meals, 0),
+                    pending_meals: total.pending_meals,
                     npo_pending_meals: npoRows.reduce((s, r) => s + r.pending_meals, 0),
                     /*
-                      มื้อที่คิดเงินไม่ได้เพราะยังไม่ได้ตั้งราคาหรือสัญญาขาดช่วง
+                      มื้อที่คิดเงินไม่ได้เพราะวันนั้นไม่มีสัญญาครอบคลุม
                       ต้องโชว์แยก ไม่ใช่ทำเป็นศูนย์ ไม่งั้นใบเบิกจะขาดไปเงียบๆ
                     */
-                    unpriced_meals: unpriced.reduce((s, r) => s + r.meals, 0),
-                    unpriced_groups: unpriced.length,
+                    unpriced_meals: total.unpriced_meals,
+                    unpriced_groups: unpricedContracts.length,
                 },
             },
         };

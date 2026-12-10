@@ -25,7 +25,9 @@ type Field =
     | { t: 'bool' }
     | { t: 'num'; min: number; max: number }
     | { t: 'dt' }
-    | { t: 'enum'; values: string[] };
+    | { t: 'enum'; values: string[] }
+    /** แผนผังตำแหน่งแผลบนรูปร่างกาย (หมุด + เส้นรอบแผล) — ดู cleanWoundMap */
+    | { t: 'woundmap' };
 
 interface FormSpec {
     type: 'handover' | 'education' | 'restraint' | 'special_care' | 'wound_care' | 'discharge';
@@ -92,6 +94,7 @@ export const FORMS: Record<string, FormSpec> = {
             wound_appearance: TL(300), exudate_type: TL(200), exudate_amount: T(100), surrounding_skin: TL(300),
             odor: T(100), pain_score: { t: 'num', min: 0, max: 10 }, cleansing_solution: TL(300),
             dressing_type: TL(300), procedure_detail: T(), wound_status: T(100), next_dressing: T(300),
+            wound_map: { t: 'woundmap' },
         },
         required: ['wound_type', 'wound_location'],
     },
@@ -120,6 +123,40 @@ export const FORM_ROUTES: Record<string, keyof typeof FORMS> = {
 
 const empty = (v: unknown) => v === null || v === undefined || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
 
+/**
+ * แผนผังแผล: [{ no, view, x, y, path? }]
+ *   view = มุมมองรูปร่างกาย (front/back/left/right) · x,y = พิกัดหมุดในระบบพิกัดของรูป (กว้าง 200 สูง 480)
+ *   path = เส้นรอบแผล [x1,y1,x2,y2,...] ในระบบพิกัดเดียวกัน
+ * เก็บเป็นตัวเลขล้วน ไม่เก็บรูปภาพ · ค่านอกกรอบ/ชนิดผิดถือว่าไม่ถูกต้อง ไม่เดาแก้ให้
+ */
+const MAP_VIEWS = ['front', 'back', 'left', 'right'];
+const MAP_W = 200, MAP_H = 480;
+export const cleanWoundMap = (key: string, v: unknown): unknown => {
+    if (!Array.isArray(v)) return new Error(`${key} ต้องเป็นรายการ`);
+    if (v.length > 12) return new Error(`${key} มีได้ไม่เกิน 12 แผล`);
+    const r1 = (n: number) => Math.round(n * 10) / 10;
+    const inX = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= MAP_W;
+    const inY = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= MAP_H;
+    const out: Row[] = [];
+    for (const m of v) {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return new Error(`${key} รูปแบบไม่ถูกต้อง`);
+        const { no, view, x, y, path } = m as Row;
+        if (!Number.isInteger(no) || (no as number) < 1 || (no as number) > 99) return new Error(`${key}: เลขแผลไม่ถูกต้อง`);
+        if (typeof view !== 'string' || !MAP_VIEWS.includes(view)) return new Error(`${key}: มุมมองไม่ถูกต้อง`);
+        if (!inX(x) || !inY(y)) return new Error(`${key}: ตำแหน่งหมุดอยู่นอกรูป`);
+        const mark: Row = { no, view, x: r1(x as number), y: r1(y as number) };
+        if (path !== undefined && path !== null) {
+            if (!Array.isArray(path) || path.length % 2 !== 0 || path.length < 6 || path.length > 600) return new Error(`${key}: เส้นรอบแผลไม่ถูกต้อง`);
+            for (let i = 0; i < path.length; i += 2) {
+                if (!inX(path[i]) || !inY(path[i + 1])) return new Error(`${key}: เส้นรอบแผลอยู่นอกรูป`);
+            }
+            mark.path = path.map(n => r1(n as number));
+        }
+        out.push(mark);
+    }
+    return out;
+};
+
 /** คืนค่าที่ผ่านการตรวจ หรือ Error ข้อความภาษาไทย */
 const clean = (key: string, f: Field, v: unknown): unknown => {
     if (empty(v)) return f.t === 'bool' ? false : null;
@@ -145,6 +182,7 @@ const clean = (key: string, f: Field, v: unknown): unknown => {
             const s = String(v).trim();
             return f.values.includes(s) ? s : new Error(`${key} ไม่ถูกต้อง`);
         }
+        case 'woundmap': return cleanWoundMap(key, v);
     }
 };
 

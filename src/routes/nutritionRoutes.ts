@@ -29,6 +29,7 @@ import {
 } from '../controllers/foodPriceController';
 import { getFoodPaymentSummary, getFoodPivotData } from '../controllers/foodPaymentController';
 import { getMalnutritionReport } from '../controllers/malnutritionReportController';
+import { getNafIcdTracking, getNafIcdDetail } from '../controllers/nafIcdController';
 import { getOpdVisits, getOpdPrefill, listOpdRecords, createOpdRecord, updateOpdRecord, deleteOpdRecord, getOpdRecordByVn } from '../controllers/nutritionOpdController';
 import { getNafSummary, getNafByAN, createNaf, updateNaf, deleteNaf, getNafHisVitals } from '../controllers/nafController';
 
@@ -177,6 +178,18 @@ export const nutritionRoutes = new Elysia({ prefix: '/api/v1/nutrition' })
     .delete('/opd/records/:id', deleteOpdRecord, {
         body: t.Object({ reason: t.String({ minLength: 1, maxLength: 500 }) }),
         detail: { summary: 'ลบบันทึก OPD งานโภชนาการ (ทำเครื่องหมาย พร้อมเหตุผล)' }
+    })
+    .post('/naf-icd/tracking', getNafIcdTracking, {
+        body: t.Object({
+            date_from: t.String(),
+            date_to: t.String(),
+            basis: t.Optional(t.Union([t.Literal('naf'), t.Literal('dch')])),
+            wards: t.Optional(t.Array(t.String(), { maxItems: 100 }))
+        }),
+        detail: { summary: 'Dashboard ผลงานโภชนาการ: ผล NAF และการลงรหัส ICD-10 E40–E46: รายผู้ป่วยที่มี NAF (basis naf = ประเมินครั้งแรกในช่วง, dch = จำหน่ายใน HIS ในช่วง ไม่เกิน 366 วัน) พร้อมสถานะรหัสใน HIS สรุปรายเดือน/รายหอ (wards = หอของ NAF ครั้งล่าสุด · อ่านอย่างเดียว)' }
+    })
+    .get('/naf-icd/:an', getNafIcdDetail, {
+        detail: { summary: 'รายละเอียดรายคน: NAF ทุกครั้ง (คะแนนรายข้อ) · รหัสวินิจฉัยทั้งหมดใน HIS · สถานะการลงรหัส' }
     })
     .post('/malnutrition-report', getMalnutritionReport, {
         body: t.Object({

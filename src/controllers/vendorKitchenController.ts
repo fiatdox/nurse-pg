@@ -1,6 +1,7 @@
 import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import type { VendorContext } from '../middlewares/vendorMiddleware';
+import { setTypeIds } from '../utils/foodBilling';
 
 /**
  * ใบงานประจำวันสำหรับบริษัทผู้รับจ้างทำอาหาร
@@ -187,9 +188,12 @@ export const vendorWardSummary = async (
     }
 
     try {
+        // ของว่างผู้บริจาคโลหิต (คิดเป็นชุด) ไม่ได้สั่งผ่านหอผู้ป่วย ไม่ต้องมีคอลัมน์ในใบจัดส่งรายหอ
+        const setIds = await setTypeIds();
         const foodTypes = await nurse`
             SELECT food_type_id, food_type_name
             FROM food_types WHERE food_type_id IN ${nurse(types)}
+              ${setIds.length ? nurse`AND food_type_id NOT IN ${nurse(setIds)}` : nurse``}
             ORDER BY food_type_id`;
 
         /*

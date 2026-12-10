@@ -16,7 +16,7 @@ import { isNutritionStaff } from './nutritionController';
  * ประเภทถูกเก็บเป็นรหัสใน food_items.food_type_id (อ้าง food_types)
  * ส่วนวงเล็บท้ายชื่อเหลือไว้เพื่อการอ่านบนฉลากและใบส่งครัวเท่านั้น ไม่ใช่แหล่งความจริง
  */
-const FOOD_CLASSES = ['สามัญ', 'พิเศษ', 'VIP'] as const;
+const FOOD_CLASSES = ['สามัญ', 'พิเศษ', 'VIP', 'สายยาง'] as const;
 type FoodClass = typeof FOOD_CLASSES[number];
 
 /**
@@ -43,7 +43,7 @@ const resolveClassIds = async (classes: readonly FoodClass[]) => {
 
 /** ตัดวงเล็บประเภทที่ผู้ใช้พิมพ์ติดมาท้ายชื่อออก จะได้ไม่กลายเป็น 'ธรรมดา (สามัญ) (พิเศษ)' */
 const stripClassSuffix = (name: string) =>
-    name.replace(/\s*\(\s*(สามัญ|พิเศษ|VIP)\s*\)\s*$/i, '').trim();
+    name.replace(/\s*\(\s*(สามัญ|พิเศษ|VIP|สายยาง)\s*\)\s*$/i, '').trim();
 
 /** เทียบชื่อซ้ำแบบตัดช่องว่างและไม่สนตัวพิมพ์ ให้ตรงกับกติกาของ uq_food_items_name_norm */
 const normalizeName = (name: string) => name.replace(/\s+/g, '').toLowerCase();
@@ -127,7 +127,7 @@ export const createFoodItems = async (
 
     if (ordered.length === 0) {
         set.status = 400;
-        return { success: false, message: 'กรุณาเลือกประเภทอย่างน้อยหนึ่งประเภท (สามัญ / พิเศษ / VIP)' };
+        return { success: false, message: 'กรุณาเลือกประเภทอย่างน้อยหนึ่งประเภท (สามัญ / พิเศษ / VIP / สายยาง)' };
     }
 
     const names = ordered.map(c => `${baseName} (${c})`);

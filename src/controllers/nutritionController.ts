@@ -556,6 +556,7 @@ export const getDailyTypeSummary = async ({ body, set }: { body: { date: string 
         normal: number;
         special: number;
         vip: number;
+        tube: number;
         npo: number;
         unspecified: number;
         total: number;
@@ -580,6 +581,7 @@ export const getDailyTypeSummary = async ({ body, set }: { body: { date: string 
                 ,COUNT(*) FILTER (WHERE s.food_type_id = 1)::int                  AS normal
                 ,COUNT(*) FILTER (WHERE s.food_type_id = 2)::int                  AS special
                 ,COUNT(*) FILTER (WHERE s.food_type_id = 3)::int                  AS vip
+                ,COUNT(*) FILTER (WHERE s.food_type_id = 4)::int                  AS tube
                 ,COUNT(*) FILTER (WHERE s.food_type_id = 9)::int                  AS npo
                 /*
                   เมนูที่ยังไม่ได้ระบุประเภท ต้องมีช่องของตัวเอง ไม่ใช่ถูกกลืนหายไป
@@ -599,7 +601,7 @@ export const getDailyTypeSummary = async ({ body, set }: { body: { date: string 
 
         const data = rows.map(r => ({ ...r, ward_name: sanitizeHTML(r.ward_name), meal_name: sanitizeHTML(r.meal_name) }));
 
-        const sum = (k: 'normal' | 'special' | 'vip' | 'npo' | 'unspecified' | 'total') =>
+        const sum = (k: 'normal' | 'special' | 'vip' | 'tube' | 'npo' | 'unspecified' | 'total') =>
             data.reduce((s, r) => s + Number(r[k]), 0);
 
         return {
@@ -612,6 +614,7 @@ export const getDailyTypeSummary = async ({ body, set }: { body: { date: string 
                     normal: sum('normal'),
                     special: sum('special'),
                     vip: sum('vip'),
+                    tube: sum('tube'),
                     npo: sum('npo'),
                     unspecified: sum('unspecified'),
                     total: sum('total'),

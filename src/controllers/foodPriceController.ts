@@ -4,6 +4,7 @@ import { isAdmin } from './systemSettingsController';
 import { resolveActor } from '../utils/nursingRecord';
 import { roundUpMoney } from '../utils/money';
 import { NPO_FOOD_TYPE_ID } from './foodItemController';
+import { setTypeIds } from '../utils/foodBilling';
 
 /**
  * ราคาอาหารตามประเภทห้อง จากผลการประกวดราคา
@@ -81,6 +82,8 @@ export const getFoodTypePrices = async (
         */
         const vendors = await nurse`
             SELECT vendor_id, vendor_name FROM vendors WHERE is_active ORDER BY vendor_name`;
+        // ประเภทที่คิดเป็นชุด (ของว่างผู้บริจาคโลหิต): price_per_day = ราคาต่อชุด, meals_per_day = 1
+        const setIds = await setTypeIds();
 
         return {
             success: true,
@@ -93,6 +96,7 @@ export const getFoodTypePrices = async (
                     is_active: r.is_active,
                     // งดอาหารไม่ต้องตั้งราคา ไม่มีอาหารส่งจริงจึงไม่คิดเงินให้บริษัท
                     billable: r.food_type_id !== NPO_FOOD_TYPE_ID,
+                    billing_unit: setIds.includes(Number(r.food_type_id)) ? 'set' : 'meal',
                     // ประเภทที่ยังไม่เคยตั้งราคาจะได้ null ไม่ใช่ 0 เพราะ "ยังไม่ตั้ง" ต่างจาก "ฟรี"
                     price_per_day: r.price_per_day === null ? null : Number(r.price_per_day),
                     meals_per_day: r.meals_per_day === null ? null : Number(r.meals_per_day),
@@ -109,6 +113,7 @@ export const getFoodTypePrices = async (
                 history: history.map(h => ({
                     ...h,
                     food_type_name: sanitizeHTML(h.food_type_name),
+                    billing_unit: setIds.includes(Number(h.food_type_id)) ? 'set' : 'meal',
                     price_per_day: Number(h.price_per_day),
                     meals_per_day: Number(h.meals_per_day),
                     contract_note: h.contract_note ? sanitizeHTML(h.contract_note) : null,
@@ -204,6 +209,8 @@ export const setFoodTypePrice = async (
 
     try {
         const exists = await nurse`SELECT 1 FROM food_types WHERE food_type_id = ${typeId} LIMIT 1`;
+        // คิดเป็นชุด = ราคาต่อชุด ไม่มีเรื่องมื้อต่อวัน (บังคับ 1 ไม่ให้หน้าจอส่ง 3 มาแล้วราคาถูกหารสาม)
+        const perDay = (await setTypeIds()).includes(typeId) ? 1 : meals;
         if (exists.length === 0) {
             set.status = 404;
             return { success: false, message: 'ไม่พบประเภทอาหารที่ต้องการตั้งราคา' };
@@ -279,7 +286,7 @@ export const setFoodTypePrice = async (
                    ,effective_from  = ${from}
                    ,effective_to    = ${to}
                    ,price_per_day   = ${price}
-                   ,meals_per_day   = ${meals}
+                   ,meals_per_day   = ${perDay}
                    ,contract_note   = ${note}
                    ,created_at      = NOW()
                    ,created_by      = ${actorId}
@@ -291,7 +298,7 @@ export const setFoodTypePrice = async (
             : await nurse`
                 INSERT INTO food_type_prices
                     (food_type_id, vendor_id, effective_from, effective_to, price_per_day, meals_per_day, contract_note, created_by, created_by_name)
-                VALUES (${typeId}, ${vendorId}, ${from}, ${to}, ${price}, ${meals}, ${note}, ${actorId}, ${actor?.fullname ?? null})
+                VALUES (${typeId}, ${vendorId}, ${from}, ${to}, ${price}, ${perDay}, ${note}, ${actorId}, ${actor?.fullname ?? null})
                 RETURNING food_type_price_id, food_type_id, price_per_day, meals_per_day,
                           TO_CHAR(effective_from, 'YYYY-MM-DD') AS effective_from,
                           TO_CHAR(effective_to,   'YYYY-MM-DD') AS effective_to`;
