@@ -739,12 +739,16 @@ export const getPatientsBYAN = async ({ body, set }: Context) => {
             `select i.an,i.hn,i.dchstts,CONCAT(p.pname,p.fname,' ',p.lname)as ptname
             ,concat(i.regdate,' ',i.regtime)as regdate,p.birthday,p.sex,a.bedno ,d.name  as doctor_name
             ,i.ward,w.name as ward_name,p.sex as gender,pt.name as pttype_name
+            ,if(i.dchdate is null, null, concat(i.dchdate,' ',ifnull(i.dchtime,'00:00:00'))) as dchdate
+            ,i.dchtype, dt.name as dchtype_name
+            ,datediff(i.dchdate, i.regdate) as los_days
             from ipt i
             left join patient p on p.hn=i.hn
             LEFT join iptadm a on a.an=i.an
             left join doctor d on d.code=i.incharge_doctor
             left join ward w on w.ward=i.ward
             left join pttype pt on pt.pttype=i.pttype
+            left join dchtype dt on dt.dchtype=i.dchtype
             where i.an = ? limit 1`,
             [an]
         );
@@ -756,7 +760,8 @@ export const getPatientsBYAN = async ({ body, set }: Context) => {
                 ptname: sanitizeHTML(row.ptname),
                 doctor_name: sanitizeHTML(row.doctor_name),
                 ward_name: sanitizeHTML(row.ward_name),
-                pttype_name: sanitizeHTML(row.pttype_name)
+                pttype_name: sanitizeHTML(row.pttype_name),
+                dchtype_name: sanitizeHTML(row.dchtype_name)
             }))
         };
     } catch (error) {

@@ -1,20 +1,34 @@
 import { Context } from 'elysia';
-import { nurse } from '../db';
+import { dietCatsOfFi, cleanCats } from '../utils/foodDiet';
+import { nurse, core_kon } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import { resolveActor, type Actor } from '../utils/nursingRecord';
 import { isAdmin } from './systemSettingsController';
+import { loadDietCategories, NPO_FOOD_TYPE_ID } from './foodItemController';
+import { getPatientFoodInfo } from '../utils/foodHis';
 
 // ฟังก์ชันสำหรับดึงข้อมูลรายการอาหาร
 export const getNutritionMenu = async ({ set }: Context) => {
     try {
-        const rows = await nurse`SELECT food_item_id, food_name, food_type_id FROM food_items WHERE is_active = 'Y'`;
+        // diet_category_ids ให้หน้าสั่งอาหารกรองเมนูตามหมวดอาหารเฉพาะโรค (ว่าง = อาหารทั่วไป)
+        const rows = await nurse`
+            SELECT fi.food_item_id, fi.food_name, fi.food_type_id, ft.food_type_name
+                  ,COALESCE((SELECT array_agg(x.diet_category_id ORDER BY x.diet_category_id)
+                             FROM food_item_diet_categories x
+                             WHERE x.food_item_id = fi.food_item_id), '{}') AS diet_category_ids
+            FROM food_items fi
+            LEFT JOIN food_types ft ON ft.food_type_id = fi.food_type_id
+            WHERE fi.is_active = 'Y'
+            ORDER BY fi.food_name`;
+        const categories = await loadDietCategories();
         return {
             success: true,
             // ป้องกันการโจมตีแบบ XSS โดยการลบแท็ก HTML ออกจากชื่ออาหาร
             data: rows.map(row => ({
                 ...row,
                 food_name: sanitizeHTML(row.food_name)
-            }))
+            })),
+            categories,
         };
     } catch (error) {
         console.error('Get nutrition menu error:', error);
@@ -108,7 +122,7 @@ export const getFoodOrdersByWard = async ({ body, set }: { body: { ward: string,
         */
         const mealPick = (mealNo: number) => nurse`
             LEFT JOIN LATERAL (
-                SELECT fo.food_order_id, fi.food_name, NULLIF(TRIM(fo.addon), '') AS addon,
+                SELECT fo.food_order_id, fo.food_item_id, fi.food_name, NULLIF(TRIM(fo.addon), '') AS addon,
                        -- COALESCE เพราะคอลัมน์เป็น NULL ตอนยังไม่รับ แล้ว NULL = 'Y' ได้ NULL ไม่ใช่ false
                        COALESCE(fo.recieve_order_status = 'Y', false) AS received, fo.reciever_name
                 FROM food_orders fo
@@ -128,6 +142,9 @@ export const getFoodOrdersByWard = async ({ body, set }: { body: { ward: string,
                 al.patient_name,
                 al.bedno,
                 b.food_order_id AS breakfast_order_id,
+                b.food_item_id  AS breakfast_item_id,
+                l.food_item_id  AS lunch_item_id,
+                d.food_item_id  AS dinner_item_id,
                 b.food_name     AS breakfast,
                 b.addon         AS breakfast_addon,
                 b.received      AS breakfast_received,
@@ -148,10 +165,14 @@ export const getFoodOrdersByWard = async ({ body, set }: { body: { ward: string,
             ORDER BY al.bedno ASC
         `;
 
+        // รหัสโรคจาก HIS ใช้แนะนำหมวดอาหาร ถ้า HIS ไม่ตอบจะได้ค่าว่าง ไม่ทำให้หน้านี้ล่ม
+        const info = await getPatientFoodInfo(rows.map(r => ({ an: String(r.an), hn: String(r.hn) })));
+
         return {
             success: true,
             data: rows.map(row => ({
                 ...row,
+                dx_hints: info.get(String(row.an))?.dx_hints ?? [],
                 patient_name: sanitizeHTML(row.patient_name),
                 // addon เป็นข้อความอิสระที่ผู้ใช้พิมพ์ ต้องล้างแท็กก่อนส่งออก
                 breakfast_addon: sanitizeHTML(row.breakfast_addon),
@@ -187,20 +208,12 @@ export const getFoodOrdersAddonByWard = async ({ body, set }: { body: { ward: st
                 fi.food_name
             FROM food_orders fo
             /*
-              หยิบทะเบียนผู้ป่วยในมาใบเดียว ไม่ใช่ JOIN ตรงๆ
-
-              พบว่ามี AN ที่มีทะเบียนค้างอยู่สองแถวโดยยังไม่จำหน่ายทั้งคู่
-              ถ้า join ธรรมดา รายการอาหารหนึ่งรายการจะถูกแตกเป็นสองแถว
-              ที่มี food_order_id เท่ากัน แล้วหน้าจอจะฟ้องว่าคีย์ซ้ำ
-              และถ้าแก้ addon จะยิงอัปเดตซ้ำสองครั้งกับรายการเดียวกัน
+              เตียงและชื่อจากทะเบียนรับเข้าที่ผูกกับคำสั่งนี้ (fo.admission_list_id) ตรง ๆ
+              ไม่หาผ่าน AN เพราะมี AN ที่มีทะเบียนค้างซ้ำสองแถว จะได้เตียงผิดใบหรือแถวแตก
+              ยังซ่อนผู้ป่วยที่จำหน่ายแล้วเหมือนเดิม
             */
-            JOIN LATERAL (
-                SELECT al.bedno, al.patient_name
-                FROM admission_list al
-                WHERE al.an = fo.an AND al.discharge_type_id = 0
-                ORDER BY al.admission_list_id DESC
-                LIMIT 1
-            ) al ON TRUE
+            JOIN admission_list al
+              ON al.admission_list_id = fo.admission_list_id AND al.discharge_type_id = 0
             JOIN food_items fi ON fo.food_item_id = fi.food_item_id
             JOIN meal m ON fo.meal = m.meal
             WHERE fo.ward = ${ward} AND fo.order_date = ${date} AND fo.meal = ${meal}
@@ -270,6 +283,29 @@ export const isNutritionStaff = async (user: unknown): Promise<{ ok: boolean; ac
     if (!actor) return { ok: false, actor: null };
     if (actor.majorName === NUTRITION_MAJOR) return { ok: true, actor };
     return { ok: await isAdmin(user), actor };
+};
+
+/**
+ * หัวหน้างานโภชนาการ = ผู้ที่ทะเบียนบุคลากรระบุเป็นหัวหน้า (หรือรักษาการ) ของกลุ่มงานโภชนศาสตร์
+ *
+ * อ่านจาก majors.supervisor_id / acting_supervisor_id ไม่ใช่ชื่อตำแหน่ง
+ * เพราะตำแหน่งในทะเบียนเป็น "นักโภชนาการ" เหมือนกันทั้งกลุ่ม
+ * เปลี่ยนหัวหน้าในทะเบียนแล้วสิทธิ์ย้ายตามเอง ไม่ต้องมีใครมาแก้ที่ระบบนี้
+ */
+export const isNutritionHead = async (user: unknown): Promise<boolean> => {
+    const actor = await resolveActor(user);
+    if (!actor?.userId) return false;
+    try {
+        const rows = await core_kon`
+            SELECT 1 FROM majors
+            WHERE "name" = ${NUTRITION_MAJOR}
+              AND (supervisor_id::text = ${actor.userId} OR acting_supervisor_id::text = ${actor.userId})
+            LIMIT 1`;
+        return rows.length > 0;
+    } catch (error) {
+        console.error('Nutrition head check error:', error);
+        return false;
+    }
 };
 
 // หน้าจอใช้ค่านี้ตัดสินว่าจะโชว์เมนูงานโภชนาการไหม การกันจริงอยู่ที่ทุก endpoint ที่เขียนข้อมูล
@@ -450,6 +486,9 @@ export const getDailyFoodSummary = async ({ body, set }: { body: { date: string 
                 ,COALESCE(w.ward_name, 'ไม่ระบุหอผู้ป่วย') AS ward_name
                 ,fo.food_item_id
                 ,COALESCE(fi.food_name, 'ไม่พบเมนูในระบบ')  AS food_name
+                -- ประเภท (สามัญ/พิเศษ/VIP/สายยาง/NPO) ใช้แยกคอลัมน์จำนวนในใบรายการอาหาร
+                ,fi.food_type_id
+                ,${dietCatsOfFi()}                          AS categories
                 ,COUNT(*)::int                              AS qty
                 ,COUNT(*) FILTER (WHERE fo.recieve_order_status = 'Y')::int AS received
                 ,COUNT(*) FILTER (WHERE fo.addon IS NOT NULL AND TRIM(fo.addon) <> '')::int AS with_addon
@@ -458,22 +497,34 @@ export const getDailyFoodSummary = async ({ body, set }: { body: { date: string 
             LEFT JOIN food_items fi ON fi.food_item_id = fo.food_item_id
             WHERE fo.order_date = ${date}
               AND fo.cancelled_at IS NULL
-            GROUP BY fo.meal, fo.ward, w.ward_name, fo.food_item_id, fi.food_name
+            GROUP BY fo.meal, fo.ward, w.ward_name, fo.food_item_id, fi.food_item_id, fi.food_name, fi.food_type_id
             ORDER BY fo.meal, w.ward_name NULLS LAST, food_name
         `;
 
-        // หมายเหตุรายคน ครัวต้องเห็นเป็นรายบรรทัด รวมยอดแทนกันไม่ได้
-        const addons = await nurse`
-            SELECT fo.meal, fo.ward, fo.an, al.bedno, al.patient_name,
-                   COALESCE(fi.food_name, '-') AS food_name, fo.addon
+        /*
+          รายการรายเตียงครบทุกเตียง ครัวต้องรู้ว่าเตียงไหนได้อาหารเฉพาะโรค (จืด เก๊าต์ ...)
+          และหมายเหตุรายคน ซึ่งรวมยอดแทนกันไม่ได้
+        */
+        const beds = await nurse`
+            SELECT fo.food_order_id, fo.meal, fo.ward, fo.an, al.bedno, al.patient_name,
+                   COALESCE(fi.food_name, '-') AS food_name,
+                   ${dietCatsOfFi()} AS categories,
+                   NULLIF(TRIM(fo.addon), '') AS addon
             FROM food_orders fo
-            LEFT JOIN admission_list al ON al.an = fo.an
-            LEFT JOIN food_items fi     ON fi.food_item_id = fo.food_item_id
+            -- เตียงจากทะเบียนรับเข้าที่ผูกกับคำสั่งนี้ นับครบทุกคำสั่งให้ตรงกับยอดรวม แม้จำหน่ายไปแล้ว
+            LEFT JOIN admission_list al ON al.admission_list_id = fo.admission_list_id
+            LEFT JOIN food_items fi ON fi.food_item_id = fo.food_item_id
             WHERE fo.order_date = ${date}
               AND fo.cancelled_at IS NULL
-              AND fo.addon IS NOT NULL AND TRIM(fo.addon) <> ''
-            ORDER BY fo.meal, fo.ward, al.bedno
+            ORDER BY fo.meal, fo.ward, al.bedno, fo.food_order_id
         `;
+        const bedRows = beds.map(r => ({
+            ...r,
+            patient_name: sanitizeHTML(r.patient_name),
+            food_name: sanitizeHTML(r.food_name),
+            categories: cleanCats(r.categories, x => String(sanitizeHTML(x))),
+            addon: r.addon ? sanitizeHTML(r.addon) : null,
+        }));
 
         /*
           สถานะรายหอ×มื้อ — ใช้เวลาล่าสุดเป็นตัวแทนของทั้งชุด
@@ -506,13 +557,14 @@ export const getDailyFoodSummary = async ({ body, set }: { body: { date: string 
             success: true,
             data: {
                 date,
-                rows: rows.map(r => ({ ...r, food_name: sanitizeHTML(r.food_name), ward_name: sanitizeHTML(r.ward_name) })),
-                addons: addons.map(r => ({
+                rows: rows.map(r => ({
                     ...r,
-                    patient_name: sanitizeHTML(r.patient_name),
                     food_name: sanitizeHTML(r.food_name),
-                    addon: sanitizeHTML(r.addon),
+                    ward_name: sanitizeHTML(r.ward_name),
+                    categories: cleanCats(r.categories, x => String(sanitizeHTML(x))),
                 })),
+                beds: bedRows,
+                addons: bedRows.filter(r => r.addon),
                 wards: status.map(r => ({
                     ...r,
                     ward_name: sanitizeHTML(r.ward_name),
@@ -807,14 +859,9 @@ export const getTrayLabels = async (
                 ,NULLIF(TRIM(fo.addon), '') AS addon
                 ,m.name AS meal_name
             FROM food_orders fo
-            -- หยิบทะเบียนใบเดียวด้วยเหตุผลเดียวกับหน้า Addon คือมี AN ที่มีทะเบียนค้างซ้ำ
-            JOIN LATERAL (
-                SELECT a.bedno, a.an, a.hn, a.patient_name
-                FROM admission_list a
-                WHERE a.an = fo.an AND a.discharge_type_id = 0
-                ORDER BY a.admission_list_id DESC
-                LIMIT 1
-            ) al ON TRUE
+            -- เตียงจากทะเบียนรับเข้าที่ผูกกับคำสั่งนี้ตรง ๆ (ดูเหตุผลที่หน้า Addon)
+            JOIN admission_list al
+              ON al.admission_list_id = fo.admission_list_id AND al.discharge_type_id = 0
             JOIN food_items fi ON fi.food_item_id = fo.food_item_id
             JOIN meal m        ON m.meal = fo.meal
             LEFT JOIN ward w   ON w.his_code = fo.ward
@@ -889,6 +936,8 @@ export const getFoodTypeDashboard = async (
                     ,fo.meal
                     ,fo.an
                     ,fo.ward
+                    ,fo.food_item_id
+                    ,fi.food_type_id
                     ,${FOOD_CLASS_SQL} AS class
                     -- ตัดวงเล็บประเภทห้องท้ายชื่อออก ให้เหลือชนิดอาหารล้วน
                     -- ใช้ [(] [)] แทน \( \) เพราะ backslash ในสตริงของ TS ถูกกลืนไปหนึ่งชั้น
@@ -911,6 +960,21 @@ export const getFoodTypeDashboard = async (
                 ,(SELECT COALESCE(json_agg(t), '[]') FROM (
                     SELECT diet AS name, COUNT(*)::int AS qty
                     FROM src GROUP BY 1 ORDER BY 2 DESC, 1) t)          AS by_diet
+                /*
+                  หมวดอาหารเฉพาะโรค × ประเภทห้อง อ่านจากตารางเชื่อม ไม่ใช่จากชื่อ
+                  เมนูที่มีหลายหมวด (เบาหวาน + Low fat) นับเข้าทุกหมวดของมัน ผลรวมจึงเกินยอดรวมได้
+                  ตัด NPO ออก เพราะงดอาหารไม่ใช่ "อาหารทั่วไป"
+                */
+                ,(SELECT COALESCE(json_agg(t), '[]') FROM (
+                    SELECT COALESCE(dc.name, 'อาหารทั่วไป') AS name,
+                           COALESCE(dc.sort_order, 0) AS sort,
+                           src.class, COUNT(*)::int AS qty,
+                           COUNT(DISTINCT src.an)::int AS patients
+                    FROM src
+                    LEFT JOIN food_item_diet_categories x ON x.food_item_id = src.food_item_id
+                    LEFT JOIN diet_categories dc ON dc.diet_category_id = x.diet_category_id
+                    WHERE src.food_type_id IS DISTINCT FROM ${NPO_FOOD_TYPE_ID}
+                    GROUP BY 1, 2, 3 ORDER BY 2, 1, 3) t)               AS by_category
                 ,(SELECT COALESCE(json_agg(t), '[]') FROM (
                     SELECT meal, class, COUNT(*)::int AS qty
                     FROM src GROUP BY 1, 2 ORDER BY 1, 2) t)            AS by_meal
@@ -956,6 +1020,7 @@ export const getFoodTypeDashboard = async (
                 },
                 by_class: clean(r.by_class),
                 by_diet: clean(r.by_diet),
+                by_category: clean(r.by_category),
                 by_meal: r.by_meal,
                 daily: r.daily,
                 by_ward: clean(r.by_ward),

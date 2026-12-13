@@ -3,7 +3,7 @@ import type { RowDataPacket } from 'mysql2';
 import { nurse, his } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import { resolveActor, toLocalDate, shiftOfTime, type Actor } from '../utils/nursingRecord';
-import { validateAnswers, answeredCount, evalItemsOf } from '../utils/focusTemplate';
+import { validateAnswers, answeredCount, evalItemsOf, toOpenLimit } from '../utils/focusTemplate';
 
 /**
  * บันทึกแผนการพยาบาลแบบ Focus list รายผู้ป่วย
@@ -244,7 +244,8 @@ export const saveFocusRecord = async ({ body, set, user }: Context & { user: any
 
     try {
         const found = await nurse`
-            SELECT id, code, title, version, body, status
+            SELECT id, code, title, version, body, status,
+                   coalesce(to_jsonb(care_plan_templates.*)->>'open_limit', 'none') AS open_limit
             FROM care_plan_templates
             WHERE id = ${templateId} AND is_deleted IS NOT TRUE
         `;
@@ -289,9 +290,27 @@ export const saveFocusRecord = async ({ body, set, user }: Context & { user: any
         }
 
         const ward = await fetchWardOfAN(an);
+        const openLimit = toOpenLimit(template.open_limit);
 
-        const saved = await nurse`
-            INSERT INTO nursing_focus_records ${nurse({
+        /* ตรวจจำนวนใบกับเพิ่มใบอยู่ในธุรกรรมเดียว และล็อกตาม (AN, แม่แบบ)
+           กันสองเครื่องกดเปิดพร้อมกันแล้วได้สองใบทั้งที่แม่แบบเปิดได้ใบเดียว */
+        const result = await nurse.begin(async sql => {
+            if (openLimit !== 'none') {
+                await sql`SELECT pg_advisory_xact_lock(hashtext(${`focus:${an}:${templateId}`}))`;
+                const existing = await sql`
+                    SELECT status FROM nursing_focus_records
+                    WHERE an = ${an} AND template_id = ${templateId}
+                      AND is_deleted IS NOT TRUE AND status <> 'cancelled'
+                `;
+                if (openLimit === 'one_per_admit' && existing.length > 0) {
+                    return { blocked: `"${template.title}" เปิดได้ใบเดียวต่อการนอนโรงพยาบาล ผู้ป่วยรายนี้มีใบแล้ว — แก้ไขในใบเดิมแทน` };
+                }
+                if (openLimit === 'one_open' && existing.some(r => r.status === 'draft')) {
+                    return { blocked: `"${template.title}" เปิดได้ทีละใบ — ปิดใบร่างเดิมเข้าเวชระเบียนก่อนจึงเปิดใบใหม่ได้` };
+                }
+            }
+            const saved = await sql`
+            INSERT INTO nursing_focus_records ${sql({
                 an,
                 ward_code: ward?.code ?? (String(payload.ward_code ?? '').trim() || null),
                 ward_name: ward?.name ?? (String(payload.ward_name ?? '').trim() || null),
@@ -317,6 +336,13 @@ export const saveFocusRecord = async ({ body, set, user }: Context & { user: any
             })}
             RETURNING *
         `;
+            return { saved };
+        });
+        if ('blocked' in result) {
+            set.status = 409;
+            return { success: false, message: result.blocked };
+        }
+        const saved = result.saved;
 
         return {
             success: true,

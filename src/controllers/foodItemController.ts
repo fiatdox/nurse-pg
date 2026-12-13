@@ -45,6 +45,18 @@ const resolveClassIds = async (classes: readonly FoodClass[]) => {
 const stripClassSuffix = (name: string) =>
     name.replace(/\s*\(\s*(สามัญ|พิเศษ|VIP|สายยาง)\s*\)\s*$/i, '').trim();
 
+/**
+ * หมวดอาหารเฉพาะโรคที่เปิดใช้ เรียงตาม sort_order
+ *
+ * ใช้ทั้งหน้าจัดการเมนู (ติ๊กตอนเพิ่ม) และหน้าสั่งอาหาร (กรองเมนู)
+ */
+export const loadDietCategories = async () => {
+    const rows = await nurse<{ diet_category_id: number, name: string }[]>`
+        SELECT diet_category_id, name FROM diet_categories
+        WHERE is_active ORDER BY sort_order, diet_category_id`;
+    return rows.map(r => ({ ...r, name: String(sanitizeHTML(r.name) ?? '') }));
+};
+
 /** เทียบชื่อซ้ำแบบตัดช่องว่างและไม่สนตัวพิมพ์ ให้ตรงกับกติกาของ uq_food_items_name_norm */
 const normalizeName = (name: string) => name.replace(/\s+/g, '').toLowerCase();
 
@@ -69,9 +81,16 @@ export const listFoodItems = async ({ set, user }: { set: any, user?: unknown })
                 ,fi.created_by_name
                 ,fi.updated_at
                 ,fi.updated_by_name
+                ,COALESCE((
+                    SELECT array_agg(dc.diet_category_id ORDER BY dc.sort_order, dc.diet_category_id)
+                    FROM food_item_diet_categories x
+                    JOIN diet_categories dc ON dc.diet_category_id = x.diet_category_id
+                    WHERE x.food_item_id = fi.food_item_id
+                 ), '{}') AS diet_category_ids
             FROM food_items fi
             LEFT JOIN food_types ft ON ft.food_type_id = fi.food_type_id
             ORDER BY fi.food_name`;
+        const categories = await loadDietCategories();
 
         return {
             success: true,
@@ -83,6 +102,7 @@ export const listFoodItems = async ({ set, user }: { set: any, user?: unknown })
                 updated_by_name: sanitizeHTML(r.updated_by_name),
                 is_active: r.is_active === 'Y',
             })),
+            categories,
         };
     } catch (error) {
         console.error('List food items error:', error);
@@ -99,7 +119,7 @@ export const listFoodItems = async ({ set, user }: { set: any, user?: unknown })
  * เคยเพิ่มไว้แค่สามัญ แล้วมาเพิ่มพิเศษกับ VIP ทีหลังโดยติ๊กครบทั้งสามช่อง
  */
 export const createFoodItems = async (
-    { body, set, user }: { body: { food_name: string, classes: string[] }, set: any, user?: unknown }
+    { body, set, user }: { body: { food_name: string, classes: string[], diet_category_ids?: number[] }, set: any, user?: unknown }
 ) => {
     const { ok, actor } = await isNutritionStaff(user);
     if (!ok) {
@@ -129,26 +149,71 @@ export const createFoodItems = async (
         set.status = 400;
         return { success: false, message: 'กรุณาเลือกประเภทอย่างน้อยหนึ่งประเภท (สามัญ / พิเศษ / VIP / สายยาง)' };
     }
-
-    const names = ordered.map(c => `${baseName} (${c})`);
+    // สายยางคิดราคาคนละแบบกับอาหารห้อง อาหารชื่อเดียวกันจึงเป็นได้กลุ่มเดียว
+    const tube = ordered.includes('สายยาง');
+    if (tube && ordered.length > 1) {
+        set.status = 400;
+        return { success: false, message: 'อาหารสายยางเลือกร่วมกับสามัญ / พิเศษ / VIP ไม่ได้ กรุณาเพิ่มแยกกัน' };
+    }
 
     try {
+        /*
+          หมวดอาหารเฉพาะโรค (ไม่บังคับ) เติมต่อท้ายชื่อก่อนวงเล็บประเภทห้อง
+          เช่น "ข้าวต้มปลา เบาหวาน Low fat (สามัญ)" ให้ครัวและฉลากอ่านออกทันที
+          แต่ยอดวิเคราะห์อ่านจากตารางเชื่อม ไม่ใช่จากชื่อ
+        */
+        const allCats = await loadDietCategories();
+        const wanted = new Set((Array.isArray(body?.diet_category_ids) ? body.diet_category_ids : []).map(Number));
+        const cats = allCats.filter(c => wanted.has(c.diet_category_id));
+        if (cats.length !== wanted.size) {
+            set.status = 400;
+            return { success: false, message: 'มีหมวดอาหารเฉพาะโรคที่ไม่อยู่ในทะเบียน กรุณาโหลดหน้าใหม่' };
+        }
+        // ชื่อที่พิมพ์มาอาจมีชื่อหมวดติดท้ายอยู่แล้ว ตัดออกก่อนจะได้ไม่ซ้ำเป็น "เบาหวาน เบาหวาน"
+        let plainName = baseName;
+        for (const c of [...cats].reverse()) {
+            const tail = ` ${c.name}`;
+            if (plainName.toLowerCase().endsWith(tail.toLowerCase())) plainName = plainName.slice(0, -tail.length).trim();
+        }
+        const fullBase = [plainName, ...cats.map(c => c.name)].join(' ');
+        if (fullBase.length > 100) {
+            set.status = 400;
+            return { success: false, message: 'ชื่ออาหารรวมหมวดยาวเกินไป (ไม่เกิน 100 ตัวอักษร)' };
+        }
+        const names = ordered.map(c => `${fullBase} (${c})`);
+
+        // ชื่อนี้มีอยู่แล้วในอีกกลุ่ม (เช่น มีข้าวต้มสามัญแล้ว จะเพิ่มข้าวต้มสายยาง) ไม่ให้ปน
+        const otherNames = FOOD_CLASSES.filter(c => (c === 'สายยาง') !== tube).map(c => normalizeName(`${fullBase} (${c})`));
+        const [clash] = await nurse<{ food_name: string }[]>`
+            SELECT food_name FROM food_items
+            WHERE lower(regexp_replace(food_name, '[[:space:]]+', '', 'g')) = ANY(${otherNames})
+            LIMIT 1`;
+        if (clash) {
+            set.status = 409;
+            return {
+                success: false,
+                message: tube
+                    ? `"${fullBase}" เป็นอาหารห้อง (สามัญ / พิเศษ / VIP) อยู่แล้ว อาหารสายยางให้ใช้ชื่อแยก`
+                    : `"${fullBase}" เป็นอาหารสายยางอยู่แล้ว อาหารห้องให้ใช้ชื่อแยก`,
+            };
+        }
+
         const existing = await nurse<{ food_name: string }[]>`
             SELECT food_name FROM food_items
             WHERE lower(regexp_replace(food_name, '[[:space:]]+', '', 'g'))
                   = ANY(${names.map(normalizeName)})`;
         const taken = new Set(existing.map(r => normalizeName(r.food_name)));
 
-        const skipped = ordered.filter(c => taken.has(normalizeName(`${baseName} (${c})`)));
+        const skipped = ordered.filter(c => taken.has(normalizeName(`${fullBase} (${c})`)));
         const toInsert = ordered
-            .map(cls => ({ cls, food_name: `${baseName} (${cls})` }))
+            .map(cls => ({ cls, food_name: `${fullBase} (${cls})` }))
             .filter(x => !taken.has(normalizeName(x.food_name)));
 
         if (toInsert.length === 0) {
             set.status = 409;
             return {
                 success: false,
-                message: `มีเมนู "${baseName}" อยู่แล้วทุกประเภทที่เลือก (${ordered.join(', ')})`,
+                message: `มีเมนู "${fullBase}" อยู่แล้วทุกประเภทที่เลือก (${ordered.join(', ')})`,
             };
         }
 
@@ -175,10 +240,18 @@ export const createFoodItems = async (
           จะขัดกับ generic ที่ระบุไว้ แล้วทำให้ตรวจชนิดไม่ผ่านทั้งที่คิวรีถูกต้อง
           จึงกำหนดชนิดของผลลัพธ์ตอนรับค่าแทน
         */
-        const inserted = await nurse`
-            INSERT INTO food_items ${nurse(values, 'food_name', 'food_type_id', 'is_active', 'created_at', 'created_by', 'created_by_name')}
-            RETURNING food_item_id, food_name, food_type_id
-        ` as unknown as { food_item_id: number, food_name: string, food_type_id: number }[];
+        // เมนูกับหมวดต้องลงพร้อมกัน ถ้าลงหมวดไม่สำเร็จจะได้ไม่มีเมนูที่ชื่อบอกว่าเบาหวานแต่ยอดนับเป็นอาหารทั่วไป
+        const inserted = await nurse.begin(async tx => {
+            const rows = await tx`
+                INSERT INTO food_items ${tx(values, 'food_name', 'food_type_id', 'is_active', 'created_at', 'created_by', 'created_by_name')}
+                RETURNING food_item_id, food_name, food_type_id
+            ` as unknown as { food_item_id: number, food_name: string, food_type_id: number }[];
+            const links = rows.flatMap(r => cats.map(c => ({ food_item_id: r.food_item_id, diet_category_id: c.diet_category_id })));
+            if (links.length) {
+                await tx`INSERT INTO food_item_diet_categories ${tx(links, 'food_item_id', 'diet_category_id')}`;
+            }
+            return rows;
+        });
 
         return {
             success: true,

@@ -2,6 +2,7 @@ import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import type { VendorContext } from '../middlewares/vendorMiddleware';
 import { setTypeIds } from '../utils/foodBilling';
+import { dietCatsOfFi, cleanCats } from '../utils/foodDiet';
 
 /**
  * ใบงานประจำวันสำหรับบริษัทผู้รับจ้างทำอาหาร
@@ -55,7 +56,7 @@ export const vendorFoodSummary = async (
 
     const types = vendor!.food_type_ids;
     if (types.length === 0) {
-        return { success: true, data: { date1, date2, menus: [], addons: [] } };
+        return { success: true, data: { date1, date2, menus: [], beds: [], addons: [] } };
     }
 
     try {
@@ -69,6 +70,7 @@ export const vendorFoodSummary = async (
                 ,fi.food_name
                 ,fi.food_type_id
                 ,ft.food_type_name
+                ,${dietCatsOfFi()}                         AS categories
                 ,COUNT(*)::int                             AS qty
                 ,COUNT(*) FILTER (WHERE fo.recieve_order_status = 'Y')::int AS received
                 ,COUNT(*) FILTER (WHERE NULLIF(TRIM(fo.addon), '') IS NOT NULL)::int AS with_addon
@@ -88,12 +90,14 @@ export const vendorFoodSummary = async (
             ORDER BY ward_name NULLS LAST, fo.meal, fi.food_name`;
 
         /*
-          รายการที่มีของเพิ่ม ต้องบอกว่าของเพิ่มนั้นของเตียงไหน
-          ครัวจัดถาดตามเตียง ถ้าบอกแค่ยอดรวมว่ามีของเพิ่มกี่ที่ จะไม่รู้ว่าใส่ถาดไหน
+          รายการรายเตียงครบทุกเตียง ไม่ใช่เฉพาะที่มีของเพิ่ม
+          ครัวจัดถาดตามเตียง ต้องรู้ว่าเตียงไหนได้อาหารเฉพาะโรค (จืด เก๊าต์ ...) ไม่ใช่แค่ยอดรวม
+          ส่งเตียงกับชื่อตามที่พิมพ์บนฉลากถาดอยู่แล้ว ไม่ส่ง HN / AN
         */
-        const addons = await nurse`
+        const beds = await nurse`
             SELECT
-                 fo.ward
+                 fo.food_order_id
+                ,fo.ward
                 ,COALESCE(w.ward_name, 'ไม่ระบุหอผู้ป่วย') AS ward_name
                 ,fo.meal
                 ,m.name                                    AS meal_name
@@ -101,27 +105,35 @@ export const vendorFoodSummary = async (
                 ,al.bedno
                 ,al.patient_name
                 ,fi.food_name
-                ,TRIM(fo.addon)                            AS addon
+                ,${dietCatsOfFi()}                         AS categories
+                ,NULLIF(TRIM(fo.addon), '')                AS addon
             FROM food_orders fo
             JOIN food_items fi ON fi.food_item_id = fo.food_item_id
-            -- หยิบทะเบียนใบเดียว ผู้ป่วยบางรายมีทะเบียนนอนค้างซ้ำ ถ้า join ตรงๆ แถวจะแตก
-            LEFT JOIN LATERAL (
-                SELECT a.bedno, a.patient_name
-                FROM admission_list a
-                WHERE a.an = fo.an AND a.discharge_type_id = 0
-                ORDER BY a.admission_list_id DESC
-                LIMIT 1
-            ) al ON TRUE
+            -- เตียงจากทะเบียนรับเข้าที่ผูกกับคำสั่งนี้ตรง ๆ นับครบทุกคำสั่งให้ตรงกับยอดรวม
+            LEFT JOIN admission_list al ON al.admission_list_id = fo.admission_list_id
             LEFT JOIN meal m ON m.meal = fo.meal
             LEFT JOIN ward w ON w.his_code = fo.ward
             WHERE fo.order_date BETWEEN ${date1} AND ${date2}
               AND fo.cancelled_at IS NULL
               -- บริษัทเห็นเฉพาะที่งานโภชนาการอนุมัติแล้ว ดู approveFoodOrders
               AND fo.approved_at IS NOT NULL
-              AND NULLIF(TRIM(fo.addon), '') IS NOT NULL
               AND fi.food_type_id IN ${nurse(types)}
               ${ward ? nurse`AND fo.ward = ${ward}` : nurse``}
-            ORDER BY ward_name NULLS LAST, fo.meal, al.bedno`;
+            ORDER BY ward_name NULLS LAST, fo.meal, al.bedno, fo.food_order_id`;
+
+        const bedRows = beds.map(r => ({
+            food_order_id: Number(r.food_order_id),
+            ward: r.ward,
+            ward_name: sanitizeHTML(r.ward_name),
+            meal: Number(r.meal),
+            meal_name: sanitizeHTML(r.meal_name ?? ''),
+            order_date: r.order_date,
+            bedno: r.bedno,
+            patient_name: sanitizeHTML(r.patient_name ?? ''),
+            food_name: sanitizeHTML(r.food_name),
+            categories: cleanCats(r.categories, x => String(sanitizeHTML(x))),
+            addon: r.addon ? sanitizeHTML(r.addon) : null,
+        }));
 
         return {
             success: true,
@@ -137,21 +149,14 @@ export const vendorFoodSummary = async (
                     food_name: sanitizeHTML(r.food_name),
                     food_type_id: Number(r.food_type_id),
                     food_type_name: sanitizeHTML(r.food_type_name ?? ''),
+                    categories: cleanCats(r.categories, x => String(sanitizeHTML(x))),
                     qty: Number(r.qty),
                     received: Number(r.received),
                     with_addon: Number(r.with_addon),
                 })),
-                addons: addons.map(r => ({
-                    ward: r.ward,
-                    ward_name: sanitizeHTML(r.ward_name),
-                    meal: Number(r.meal),
-                    meal_name: sanitizeHTML(r.meal_name ?? ''),
-                    order_date: r.order_date,
-                    bedno: r.bedno,
-                    patient_name: sanitizeHTML(r.patient_name ?? ''),
-                    food_name: sanitizeHTML(r.food_name),
-                    addon: sanitizeHTML(r.addon),
-                })),
+                beds: bedRows,
+                // เดิมส่งเฉพาะรายการที่มีของเพิ่ม คงไว้ให้หน้าจอรุ่นเก่า
+                addons: bedRows.filter(r => r.addon),
             },
         };
     } catch (error) {
@@ -320,13 +325,9 @@ export const vendorTrayLabels = async (
                 ,NULLIF(TRIM(fo.addon), '')                AS addon
                 ,m.name                                    AS meal_name
             FROM food_orders fo
-            JOIN LATERAL (
-                SELECT a.bedno, a.patient_name
-                FROM admission_list a
-                WHERE a.an = fo.an AND a.discharge_type_id = 0
-                ORDER BY a.admission_list_id DESC
-                LIMIT 1
-            ) al ON TRUE
+            -- เตียงจากทะเบียนรับเข้าที่ผูกกับคำสั่งนี้ตรง ๆ ไม่หาผ่าน AN (มี AN ที่มีทะเบียนค้างซ้ำ)
+            JOIN admission_list al
+              ON al.admission_list_id = fo.admission_list_id AND al.discharge_type_id = 0
             JOIN food_items fi ON fi.food_item_id = fo.food_item_id
             JOIN meal m        ON m.meal = fo.meal
             LEFT JOIN ward w   ON w.his_code = fo.ward

@@ -3,7 +3,8 @@ import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import { resolveActor, type Actor } from '../utils/nursingRecord';
 import { isAdmin } from './systemSettingsController';
-import { normalizeTemplateBody, type TemplateBody } from '../utils/focusTemplate';
+import { createHash } from 'node:crypto';
+import { normalizeTemplateBody, toOpenLimit, type TemplateBody } from '../utils/focusTemplate';
 
 /**
  * แม่แบบแผนการพยาบาลแบบ Focus list (CNPG)
@@ -52,6 +53,93 @@ const cleanBody = (body: TemplateBody): TemplateBody => ({
         })),
     })),
 });
+
+/* ---------- รูปพื้นหลังของรายการชนิด "รูปวาด" ---------- */
+
+const IMAGE_MAX_BYTES = 3 * 1024 * 1024;
+
+/** ดูชนิดไฟล์จากไบต์ต้นไฟล์ ไม่เชื่อ Content-Type หรือนามสกุลที่ client บอก */
+const sniffImage = (buf: Uint8Array): string | null => {
+    if (buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (buf.length > 12 && String.fromCharCode(...buf.slice(0, 4)) === 'RIFF' && String.fromCharCode(...buf.slice(8, 12)) === 'WEBP') return 'image/webp';
+    return null;
+};
+
+/** รูปที่อ้างถึงในแม่แบบต้องมีอยู่จริง ไม่งั้นพยาบาลจะเปิดใบแล้วเจอกรอบว่าง */
+const missingImages = async (body: TemplateBody): Promise<number[]> => {
+    const ids = [...new Set(body.sections.flatMap(s => s.evaluations.map(e => e.image_id).filter((v): v is number => Boolean(v))))];
+    if (ids.length === 0) return [];
+    const rows = await nurse`SELECT id FROM care_plan_images WHERE id IN ${nurse(ids)}`;
+    const found = new Set(rows.map(r => Number(r.id)));
+    return ids.filter(id => !found.has(id));
+};
+
+// ---------- อัปโหลดรูป (ผู้ดูแลระบบ) ----------
+export const uploadFocusImage = async ({ body, set, user }: Context & { user: any }) => {
+    const denied = await requireAdmin(user, set);
+    if (denied) return denied;
+    const actor = await resolveActor(user);
+
+    const file = (body as { file?: unknown })?.file;
+    if (!(file instanceof Blob)) {
+        set.status = 400;
+        return { success: false, message: 'กรุณาเลือกไฟล์รูป' };
+    }
+    if (file.size === 0 || file.size > IMAGE_MAX_BYTES) {
+        set.status = 400;
+        return { success: false, message: 'รูปต้องมีขนาดไม่เกิน 3 MB' };
+    }
+
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const mime = sniffImage(buf);
+    if (!mime) {
+        set.status = 400;
+        return { success: false, message: 'รองรับเฉพาะรูป PNG, JPEG หรือ WebP' };
+    }
+    const sha = createHash('sha256').update(buf).digest('hex');
+    const name = (sanitizeHTML((file as File).name ?? '') ?? '').slice(0, 255) || null;
+
+    try {
+        /* รูปเดียวกันอัปโหลดซ้ำได้ id เดิม (ไม่เก็บซ้ำ) */
+        const rows = await nurse`
+            INSERT INTO care_plan_images (mime_type, byte_size, sha256, data, original_name, created_by)
+            VALUES (${mime}, ${buf.length}, ${sha}, ${Buffer.from(buf)}, ${name}, ${actor?.username ?? null})
+            ON CONFLICT (sha256) DO UPDATE SET sha256 = EXCLUDED.sha256
+            RETURNING id
+        `;
+        return { success: true, data: { id: Number(rows[0]!.id) } };
+    } catch (error) {
+        console.error('Upload focus image error:', error);
+        set.status = 500;
+        return { success: false, message: 'อัปโหลดรูปไม่สำเร็จ' };
+    }
+};
+
+// ---------- เปิดรูป (ผู้ใช้ที่เข้าระบบทุกคน — เป็นแผนภาพอ้างอิง ไม่ใช่ข้อมูลผู้ป่วย) ----------
+export const getFocusImage = async ({ params, set }: Context) => {
+    const imageId = Number((params as { id: string }).id);
+    if (!Number.isInteger(imageId) || imageId <= 0) {
+        set.status = 400;
+        return { success: false, message: 'id ไม่ถูกต้อง' };
+    }
+    try {
+        const rows = await nurse`SELECT mime_type, data FROM care_plan_images WHERE id = ${imageId}`;
+        if (rows.length === 0) {
+            set.status = 404;
+            return { success: false, message: 'ไม่พบรูป' };
+        }
+        set.headers['Content-Type'] = String(rows[0]!.mime_type);
+        /* แถวไม่เคยถูกแก้ เก็บแคชในเครื่องได้นาน */
+        set.headers['Cache-Control'] = 'private, max-age=604800, immutable';
+        set.headers['X-Content-Type-Options'] = 'nosniff';
+        return new Response(new Uint8Array(rows[0]!.data as Uint8Array));
+    } catch (error) {
+        console.error('Get focus image error:', error);
+        set.status = 500;
+        return { success: false, message: 'เปิดรูปไม่สำเร็จ' };
+    }
+};
 
 const sanitizeRow = (row: Record<string, unknown>) => ({
     ...row,
@@ -129,6 +217,8 @@ export const listFocusTemplates = async ({ query, set, user }: Context & { user:
     try {
         const rows = await nurse`
             SELECT id, code, title, objective, owner_ward_code, owner_ward_name,
+                   -- อ่านผ่าน to_jsonb: ก่อนรัน sql/2026-12-13_care_plan_open_limit.sql ยังไม่มีคอลัมน์นี้ (ถือเป็น none)
+                   coalesce(to_jsonb(care_plan_templates.*)->>'open_limit', 'none') AS open_limit,
                    version, status, updated_at, updated_by, updated_by_name,
                    created_at, created_by, created_by_name,
                    jsonb_array_length(body->'sections') AS section_count
@@ -177,7 +267,7 @@ export const getFocusTemplate = async ({ params, set, user }: Context & { user: 
             return { success: false, message: 'แม่แบบนี้ยังไม่เผยแพร่' };
         }
 
-        return { success: true, can_manage: canManage, data: sanitizeRow(row) };
+        return { success: true, can_manage: canManage, data: { ...sanitizeRow(row), open_limit: toOpenLimit(row.open_limit) } };
     } catch (error) {
         console.error('Get focus template error:', error);
         set.status = 500;
@@ -221,6 +311,12 @@ export const saveFocusTemplate = async ({ body, set, user }: Context & { user: a
         return { success: false, message: built.error };
     }
 
+    const missing = await missingImages(built.body);
+    if (missing.length) {
+        set.status = 400;
+        return { success: false, message: `ไม่พบรูปที่แนบไว้ (รหัส ${missing.join(', ')}) กรุณาแนบรูปใหม่` };
+    }
+
     const values = {
         code,
         title,
@@ -232,6 +328,8 @@ export const saveFocusTemplate = async ({ body, set, user }: Context & { user: a
         // สร้างมาเป็นร่างเสมอ ต้องกดเผยแพร่อีกครั้งจึงจะมีคนหยิบไปใช้ได้
         status: 'draft',
     };
+    // ใส่เฉพาะเมื่อไม่ใช่ค่าเริ่มต้น — สร้างแม่แบบได้ตามปกติแม้ยังไม่ได้เพิ่มคอลัมน์
+    const openLimit = toOpenLimit(payload.open_limit);
 
     const lengthError = tooLong(values);
     if (lengthError) {
@@ -243,6 +341,7 @@ export const saveFocusTemplate = async ({ body, set, user }: Context & { user: a
         const saved = await nurse`
             INSERT INTO care_plan_templates ${nurse({
                 ...values,
+                ...(openLimit !== 'none' ? { open_limit: openLimit } : {}),
                 body: asJson(values.body),
                 created_at: new Date(),
                 created_by: actor.username,
@@ -323,12 +422,23 @@ export const updateFocusTemplate = async ({ params, body, set, user }: Context &
             values.owner_ward_name = await wardNameOf(wardCode);
         }
 
+        // จำนวนใบต่อผู้ป่วย — เป็นกติกาการใช้งาน ไม่ใช่เนื้อหา จึงไม่ขยับเลขรุ่น
+        if (payload.open_limit !== undefined) {
+            const openLimit = toOpenLimit(payload.open_limit);
+            if (openLimit !== toOpenLimit(prev.open_limit)) values.open_limit = openLimit;
+        }
+
         let bodyChanged = false;
         if (payload.body !== undefined) {
             const built = normalizeTemplateBody(payload.body);
             if ('error' in built) {
                 set.status = 400;
                 return { success: false, message: built.error };
+            }
+            const missing = await missingImages(built.body);
+            if (missing.length) {
+                set.status = 400;
+                return { success: false, message: `ไม่พบรูปที่แนบไว้ (รหัส ${missing.join(', ')}) กรุณาแนบรูปใหม่` };
             }
             const cleaned = cleanBody(built.body);
             bodyChanged = JSON.stringify(cleaned) !== JSON.stringify(prev.body);

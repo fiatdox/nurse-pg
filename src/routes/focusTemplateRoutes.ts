@@ -8,6 +8,8 @@ import {
     setFocusTemplateStatus,
     getFocusTemplateRevisions,
     deleteFocusTemplate,
+    uploadFocusImage,
+    getFocusImage,
 } from '../controllers/focusTemplateController';
 
 /**
@@ -28,6 +30,15 @@ export const focusTemplateRoutes = new Elysia({ prefix: '/api/v1/care-plan-templ
             q: t.Optional(t.String()),
         }),
         detail: { summary: 'รายการแม่แบบ Focus list (ไม่ระบุ status = เฉพาะที่เผยแพร่แล้ว)' },
+    })
+    // รูปพื้นหลังของรายการชนิด "รูปวาด" — ประกาศก่อน /:id
+    .get('/images/:id', getFocusImage, {
+        params: t.Object({ id: t.String() }),
+        detail: { summary: 'รูปพื้นหลังสำหรับวาด (แผนภาพอ้างอิง)' },
+    })
+    .post('/images', uploadFocusImage, {
+        body: t.Object({ file: t.File({ maxSize: '3m' }) }),
+        detail: { summary: 'อัปโหลดรูปพื้นหลังสำหรับวาด (เฉพาะผู้ดูแลระบบ · PNG/JPEG/WebP ≤ 3 MB)' },
     })
     .get('/:id', getFocusTemplate, {
         params: t.Object({ id: t.String() }),

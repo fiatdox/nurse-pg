@@ -214,7 +214,7 @@ export const formContent = (an: unknown, type: unknown, v: Row) => ({
 });
 
 const SELECT_COLS = nurse`
-    id, an, ward_code, form_type, TO_CHAR(record_datetime, 'YYYY-MM-DD HH24:MI:SS') AS record_datetime, shift, data, nurse_name,
+    id, an, ward_code, ward_name, form_type, TO_CHAR(record_datetime, 'YYYY-MM-DD HH24:MI:SS') AS record_datetime, shift, data, nurse_name,
     signed_by, signed_name, signed_position, TO_CHAR(signed_at, 'YYYY-MM-DD HH24:MI:SS') AS signed_at,
     content_hash, version, created_by, TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at,
     TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at`;
@@ -226,6 +226,7 @@ const toRecord = (spec: FormSpec, r: Row, username: string) => {
     const data = (r.data ?? {}) as Row;
     const out: Row = {
         id: Number(r.id), an: r.an, record_datetime: r.record_datetime, shift: r.shift, ward_code: r.ward_code,
+        ward_name: sanitizeHTML(String(r.ward_name ?? '')) || null,
         updated_at: r.updated_at,
     };
     for (const [k, v] of Object.entries(data)) out[k] = sanitizeDeep(v);

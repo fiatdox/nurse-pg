@@ -205,7 +205,8 @@ export const nutritionRoutes = new Elysia({ prefix: '/api/v1/nutrition' })
     .post('/food-items', createFoodItems, {
         body: t.Object({
             food_name: t.String(),
-            classes: t.Array(t.String(), { minItems: 1 })
+            classes: t.Array(t.String(), { minItems: 1 }),
+            diet_category_ids: t.Optional(t.Array(t.Number(), { maxItems: 10 }))
         }),
         detail: { summary: 'เพิ่มเมนูอาหาร สร้างหนึ่งแถวต่อหนึ่งประเภทห้องที่เลือก (สามัญ / พิเศษ / VIP)' }
     })

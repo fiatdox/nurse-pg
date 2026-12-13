@@ -1,6 +1,10 @@
 import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import { isAdmin } from './systemSettingsController';
+import { isNutritionHead } from './nutritionController';
+
+/** ตั้ง/ลบสัญญาราคาได้: ผู้ดูแลระบบ หรือหัวหน้างานโภชนาการ (ผู้ดูแลสัญญากับบริษัทโดยตรง) */
+const canManagePrices = async (user: unknown) => (await isAdmin(user)) || (await isNutritionHead(user));
 import { resolveActor } from '../utils/nursingRecord';
 import { roundUpMoney } from '../utils/money';
 import { NPO_FOOD_TYPE_ID } from './foodItemController';
@@ -89,7 +93,7 @@ export const getFoodTypePrices = async (
             success: true,
             data: {
                 as_of: asOf,
-                can_manage: await isAdmin(user),
+                can_manage: await canManagePrices(user),
                 types: rows.map(r => ({
                     food_type_id: r.food_type_id,
                     food_type_name: sanitizeHTML(r.food_type_name),
@@ -159,9 +163,9 @@ export const setFoodTypePrice = async (
     }
 ) => {
     // ตรวจสิทธิ์ที่เซิร์ฟเวอร์เสมอ การซ่อนเมนูฝั่งหน้าจอเป็นแค่ความสะดวก ไม่ใช่การป้องกัน
-    if (!(await isAdmin(user))) {
+    if (!(await canManagePrices(user))) {
         set.status = 403;
-        return { success: false, message: 'เฉพาะผู้ดูแลระบบเท่านั้นที่ตั้งราคาอาหารได้' };
+        return { success: false, message: 'เฉพาะผู้ดูแลระบบหรือหัวหน้างานโภชนาการเท่านั้นที่ตั้งราคาอาหารได้' };
     }
 
     const typeId = Number(body?.food_type_id);
@@ -327,9 +331,9 @@ export const setFoodTypePrice = async (
 export const deleteFoodTypePrice = async (
     { body, set, user }: { body: { food_type_price_id: number }, set: any, user?: unknown }
 ) => {
-    if (!(await isAdmin(user))) {
+    if (!(await canManagePrices(user))) {
         set.status = 403;
-        return { success: false, message: 'เฉพาะผู้ดูแลระบบเท่านั้นที่ลบราคาได้' };
+        return { success: false, message: 'เฉพาะผู้ดูแลระบบหรือหัวหน้างานโภชนาการเท่านั้นที่ลบราคาได้' };
     }
 
     const id = Number(body?.food_type_price_id);

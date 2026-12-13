@@ -9,9 +9,49 @@
  * เขียนไว้ที่เดียวเพื่อไม่ให้กติกาสองฝั่งเพี้ยนจากกัน
  */
 
-export type EvalKind = 'check' | 'choice' | 'number' | 'text' | 'time';
+export type EvalKind = 'check' | 'choice' | 'number' | 'text' | 'time' | 'drawing';
 
-export const EVAL_KINDS: EvalKind[] = ['check', 'choice', 'number', 'text', 'time'];
+export const EVAL_KINDS: EvalKind[] = ['check', 'choice', 'number', 'text', 'time', 'drawing'];
+
+/**
+ * คำตอบของรายการชนิด "รูปวาด" — เส้นที่พยาบาลวาดทับรูปพื้นหลัง เก็บเป็นพิกัด ไม่เก็บภาพ
+ * พิกัด p เป็นคู่ x,y สลับกัน ในระบบ 0-1000 ของกว้าง/สูงรูป (ย่อขยายจอไหนก็ตรงตำแหน่งเดิม)
+ */
+export interface DrawingStroke { c: string; w: number; p: number[] }
+export interface DrawingAnswer { strokes: DrawingStroke[] }
+export type AnswerValue = boolean | number | string | DrawingAnswer;
+
+const DRAW = { strokes: 300, pointsPerStroke: 4000, points: 40000, minW: 1, maxW: 30 };
+const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+/** ตรวจและปัดค่าเส้นที่วาด — คืน null เมื่อไม่มีเส้นเลย (ถือว่ายังไม่ตอบ) */
+export const cleanDrawing = (raw: unknown): { error: string } | { value: DrawingAnswer | null } => {
+    const strokes = (raw as { strokes?: unknown } | null)?.strokes;
+    if (!Array.isArray(strokes)) return { error: 'รูปวาดต้องมีรายการเส้น (strokes)' };
+    if (strokes.length > DRAW.strokes) return { error: `วาดได้ไม่เกิน ${DRAW.strokes} เส้น` };
+    const out: DrawingStroke[] = [];
+    let total = 0;
+    for (const s of strokes) {
+        const src = (s ?? {}) as Record<string, unknown>;
+        const c = String(src.c ?? '');
+        if (!COLOR_RE.test(c)) return { error: 'สีของเส้นไม่ถูกต้อง' };
+        const w = Number(src.w);
+        if (!Number.isFinite(w) || w < DRAW.minW || w > DRAW.maxW) return { error: 'ขนาดเส้นไม่ถูกต้อง' };
+        const p = Array.isArray(src.p) ? src.p : [];
+        if (p.length < 2 || p.length % 2 !== 0) return { error: 'พิกัดของเส้นไม่ครบคู่' };
+        if (p.length > DRAW.pointsPerStroke) return { error: 'เส้นหนึ่งยาวเกินไป' };
+        const pts: number[] = [];
+        for (const n of p) {
+            const v = Math.round(Number(n));
+            if (!Number.isFinite(v) || v < 0 || v > 1000) return { error: 'พิกัดของเส้นอยู่นอกรูป' };
+            pts.push(v);
+        }
+        total += pts.length;
+        if (total > DRAW.points) return { error: 'รูปวาดมีรายละเอียดมากเกินไป' };
+        out.push({ c: c.toLowerCase(), w: Math.round(w * 10) / 10, p: pts });
+    }
+    return { value: out.length ? { strokes: out } : null };
+};
 
 export interface EvalItem {
     id: string;
@@ -25,6 +65,8 @@ export interface EvalItem {
     options?: string[];
     /** choice — ให้พิมพ์คำตอบนอกตัวเลือกได้ (ช่อง "…(ระบุ)" ในฟอร์มกระดาษ) */
     allow_other?: boolean;
+    /** drawing — รูปพื้นหลังที่ให้วาดทับ (care_plan_images.id) */
+    image_id?: number;
 }
 
 export interface Section {
@@ -170,6 +212,12 @@ export const normalizeTemplateBody = (
                 next.allow_other = allowOther;
             }
 
+            if (kind === 'drawing') {
+                const imageId = Number(item.image_id);
+                if (!Number.isInteger(imageId) || imageId <= 0) return { error: `${at}: กรุณาแนบรูปสำหรับวาด` };
+                next.image_id = imageId;
+            }
+
             evaluations.push(next);
         }
 
@@ -208,7 +256,7 @@ const MAX_TEXT_ANSWER = 500;
 export const validateAnswers = (
     structure: unknown,
     raw: unknown
-): { error: string } | { answers: Record<string, boolean | number | string> } => {
+): { error: string } | { answers: Record<string, AnswerValue> } => {
     const items = evalItemsOf(structure);
     const input = (raw ?? {}) as Record<string, unknown>;
 
@@ -216,7 +264,7 @@ export const validateAnswers = (
         return { error: 'ผลการประเมินต้องเป็นชุดข้อมูลแบบคีย์-ค่า' };
     }
 
-    const answers: Record<string, boolean | number | string> = {};
+    const answers: Record<string, AnswerValue> = {};
 
     for (const [key, value] of Object.entries(input)) {
         const item = items.get(key);
@@ -273,6 +321,12 @@ export const validateAnswers = (
                 answers[key] = text;
                 break;
             }
+            case 'drawing': {
+                const drawn = cleanDrawing(value);
+                if ('error' in drawn) return { error: `${at}: ${drawn.error}` };
+                if (drawn.value) answers[key] = drawn.value;
+                break;
+            }
         }
     }
 
@@ -291,3 +345,12 @@ export const answeredCount = (structure: unknown, answers: unknown): { answered:
     }
     return { answered, total: items.size };
 };
+
+/**
+ * จำนวนใบที่ผู้ป่วยหนึ่งราย (AN) เปิดจากแม่แบบนี้ได้
+ * none = ไม่จำกัด · one_open = ทีละใบ (ปิดใบร่างเดิมก่อน) · one_per_admit = ใบเดียวตลอดการนอน รพ.
+ */
+export const OPEN_LIMITS = ['none', 'one_open', 'one_per_admit'] as const;
+export type OpenLimit = typeof OPEN_LIMITS[number];
+export const toOpenLimit = (v: unknown): OpenLimit =>
+    (OPEN_LIMITS as readonly string[]).includes(String(v)) ? (v as OpenLimit) : 'none';
