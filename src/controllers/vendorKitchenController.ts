@@ -11,9 +11,10 @@ import { dietCatsOfFi, cleanCats } from '../utils/foodDiet';
  * ไม่ใช่ยอดที่งานโภชนาการรับแล้ว เพราะบริษัทต้องเอาไปเตรียมของและจัดถาด
  * ซึ่งเกิดก่อนการรับมอบ ถ้านับยอดที่รับแล้ว ใบงานจะว่างเปล่าทุกวัน
  *
- * แต่ไม่ใช่ทุกรายการที่หอสั่ง — เห็นเฉพาะรายการที่งานโภชนาการอนุมัติแล้วเท่านั้น
- * รายการดิบยังแก้ไขได้จนถึงเวลาปิดยอด ถ้าให้บริษัทเห็นทันทีที่หอกดสั่ง
- * บริษัทจะตั้งหม้อตามยอดที่ยังไม่นิ่ง แล้วของที่ทำเกินจะไม่มีใครรับผิดชอบ
+ * ลำดับงาน: หอผู้ป่วยสั่ง → บริษัทเห็นทันที → งานโภชนาการตรวจรับภายหลัง (ตั้งต้นการจ่ายเงิน)
+ * เดิมต้องรองานโภชนาการกดอนุมัติก่อนบริษัทจึงจะเห็น แต่อาหารเช้าสั่งหลัง 16.00 น.
+ * ซึ่งงานโภชนาการเลิกงานแล้ว ไม่มีใครอนุมัติ — จึงเปิดให้บริษัทเห็นยอดสดตลอด
+ * ยอดยังเปลี่ยนได้ (หอสั่งเพิ่ม/ยกเลิก) ใบงานจึงส่งรายการที่ยกเลิกไปด้วย ให้ครัวดึงถาดออกได้
  *
  * ทุกคิวรีกรองด้วย vendor_food_types ที่ผูกมากับ token เสมอ
  * บริษัทจึงเห็นเฉพาะประเภทอาหารที่ตัวเองรับผิดชอบ ไม่เห็นของเจ้าอื่น
@@ -56,7 +57,7 @@ export const vendorFoodSummary = async (
 
     const types = vendor!.food_type_ids;
     if (types.length === 0) {
-        return { success: true, data: { date1, date2, menus: [], beds: [], addons: [] } };
+        return { success: true, data: { date1, date2, menus: [], beds: [], addons: [], cancelled: [] } };
     }
 
     try {
@@ -81,8 +82,6 @@ export const vendorFoodSummary = async (
             LEFT JOIN ward w        ON w.his_code = fo.ward
             WHERE fo.order_date BETWEEN ${date1} AND ${date2}
               AND fo.cancelled_at IS NULL
-              -- บริษัทเห็นเฉพาะที่งานโภชนาการอนุมัติแล้ว ดู approveFoodOrders
-              AND fo.approved_at IS NOT NULL
               AND fi.food_type_id IN ${nurse(types)}
               ${ward ? nurse`AND fo.ward = ${ward}` : nurse``}
             GROUP BY fo.ward, w.ward_name, fo.meal, m.name,
@@ -107,6 +106,7 @@ export const vendorFoodSummary = async (
                 ,fi.food_name
                 ,${dietCatsOfFi()}                         AS categories
                 ,NULLIF(TRIM(fo.addon), '')                AS addon
+                ,TO_CHAR(fo.create_datetime, 'DD/MM HH24:MI') AS ordered_at
             FROM food_orders fo
             JOIN food_items fi ON fi.food_item_id = fo.food_item_id
             -- เตียงจากทะเบียนรับเข้าที่ผูกกับคำสั่งนี้ตรง ๆ นับครบทุกคำสั่งให้ตรงกับยอดรวม
@@ -115,8 +115,6 @@ export const vendorFoodSummary = async (
             LEFT JOIN ward w ON w.his_code = fo.ward
             WHERE fo.order_date BETWEEN ${date1} AND ${date2}
               AND fo.cancelled_at IS NULL
-              -- บริษัทเห็นเฉพาะที่งานโภชนาการอนุมัติแล้ว ดู approveFoodOrders
-              AND fo.approved_at IS NOT NULL
               AND fi.food_type_id IN ${nurse(types)}
               ${ward ? nurse`AND fo.ward = ${ward}` : nurse``}
             ORDER BY ward_name NULLS LAST, fo.meal, al.bedno, fo.food_order_id`;
@@ -133,7 +131,34 @@ export const vendorFoodSummary = async (
             food_name: sanitizeHTML(r.food_name),
             categories: cleanCats(r.categories, x => String(sanitizeHTML(x))),
             addon: r.addon ? sanitizeHTML(r.addon) : null,
+            ordered_at: r.ordered_at ?? null,
         }));
+
+        /*
+          รายการที่หอยกเลิกในช่วงเดียวกัน — บริษัทเห็นยอดสดและอาจเตรียมถาดไปแล้ว
+          ต้องรู้ว่าเตียงไหนถูกยกเลิกเมื่อไร จะได้ไม่ส่งเกิน (ค่าอาหารนับเฉพาะที่ตรวจรับแล้วอยู่ดี)
+        */
+        const cancelled = await nurse`
+            SELECT
+                 fo.food_order_id
+                ,fo.ward
+                ,COALESCE(w.ward_name, 'ไม่ระบุหอผู้ป่วย') AS ward_name
+                ,fo.meal
+                ,m.name                                    AS meal_name
+                ,TO_CHAR(fo.order_date, 'YYYY-MM-DD')      AS order_date
+                ,al.bedno
+                ,fi.food_name
+                ,TO_CHAR(fo.cancelled_at, 'DD/MM HH24:MI') AS cancelled_at
+            FROM food_orders fo
+            JOIN food_items fi ON fi.food_item_id = fo.food_item_id
+            LEFT JOIN admission_list al ON al.admission_list_id = fo.admission_list_id
+            LEFT JOIN meal m ON m.meal = fo.meal
+            LEFT JOIN ward w ON w.his_code = fo.ward
+            WHERE fo.order_date BETWEEN ${date1} AND ${date2}
+              AND fo.cancelled_at IS NOT NULL
+              AND fi.food_type_id IN ${nurse(types)}
+              ${ward ? nurse`AND fo.ward = ${ward}` : nurse``}
+            ORDER BY fo.cancelled_at DESC`;
 
         return {
             success: true,
@@ -155,6 +180,17 @@ export const vendorFoodSummary = async (
                     with_addon: Number(r.with_addon),
                 })),
                 beds: bedRows,
+                cancelled: cancelled.map(r => ({
+                    food_order_id: Number(r.food_order_id),
+                    ward: r.ward,
+                    ward_name: sanitizeHTML(r.ward_name),
+                    meal: Number(r.meal),
+                    meal_name: sanitizeHTML(r.meal_name ?? ''),
+                    order_date: r.order_date,
+                    bedno: r.bedno,
+                    food_name: sanitizeHTML(r.food_name),
+                    cancelled_at: r.cancelled_at,
+                })),
                 // เดิมส่งเฉพาะรายการที่มีของเพิ่ม คงไว้ให้หน้าจอรุ่นเก่า
                 addons: bedRows.filter(r => r.addon),
             },
@@ -214,8 +250,6 @@ export const vendorWardSummary = async (
                 JOIN food_items fi ON fi.food_item_id = fo.food_item_id
                 WHERE fo.order_date BETWEEN ${date1} AND ${date2}
                   AND fo.cancelled_at IS NULL
-              -- บริษัทเห็นเฉพาะที่งานโภชนาการอนุมัติแล้ว ดู approveFoodOrders
-              AND fo.approved_at IS NOT NULL
                   AND fi.food_type_id IN ${nurse(types)}
             ), wards AS (
                 SELECT DISTINCT ward FROM src
@@ -334,8 +368,6 @@ export const vendorTrayLabels = async (
             WHERE fo.order_date = ${date}
               AND fo.meal = ${Number(meal)}
               AND fo.cancelled_at IS NULL
-              -- บริษัทเห็นเฉพาะที่งานโภชนาการอนุมัติแล้ว ดู approveFoodOrders
-              AND fo.approved_at IS NOT NULL
               AND fi.food_type_id IN ${nurse(types)}
               ${ward ? nurse`AND fo.ward = ${ward}` : nurse``}
             ORDER BY w.ward_name NULLS LAST, al.bedno, fo.food_order_id`;
@@ -384,8 +416,6 @@ export const vendorWards = async (
             LEFT JOIN ward w   ON w.his_code = fo.ward
             WHERE fo.order_date BETWEEN ${date1} AND ${date2}
               AND fo.cancelled_at IS NULL
-              -- บริษัทเห็นเฉพาะที่งานโภชนาการอนุมัติแล้ว ดู approveFoodOrders
-              AND fo.approved_at IS NOT NULL
               AND fi.food_type_id IN ${nurse(types)}
             ORDER BY ward_name`;
 

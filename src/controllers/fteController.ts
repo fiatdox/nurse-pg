@@ -4,7 +4,7 @@ import { wardGroupOf, groupInfo } from '../utils/wardGroup';
 import { workdaysBetween, monthBounds } from '../utils/workdays';
 import {
     HOURS_PER_SHIFT, MONTHLY_FTE_WEIGHT, MONTHLY_PRODUCT_WEIGHT, FTE_HEADCOUNT_HOURS,
-    emptyStaff, addStaff, regularCount, totalCount, round2, pct,
+    emptyStaff, addStaff, regularCount, totalCount, staffEquivalent, round2, pct,
     workload, fteOf, productOf, productByTypeOf, safeDiv,
     type ShiftStaff, type Params,
 } from '../utils/fte';
@@ -92,14 +92,20 @@ export const getFTEByWard = async (
                 ,COUNT(CASE WHEN a.severity_level_id = 5 THEN 1 END)::int AS t5
             FROM date_series ds
             CROSS JOIN shift_series ss
-            LEFT JOIN admission_shift_daily_record a
+            /*
+              กรองหอในวงเล็บก่อนแล้วค่อย LEFT JOIN กับวันที่ x เวร
+              เดิมกรองด้วย WHERE หลัง LEFT JOIN ทำให้เวรที่หอนี้ไม่ได้บันทึก แต่หออื่นบันทึกไว้
+              หายไปทั้งแถว คนที่ขึ้นเวรนั้นจึงไม่ถูกนับทั้งในตาราง product และค่าเวร
+            */
+            LEFT JOIN (
+                admission_shift_daily_record a
+                JOIN admission_list al
+                  ON al.admission_list_id = a.admission_list_id
+                 AND al.ward IN ${nurse(group.codes)}
+            )
                    ON a.record_date = ds.record_date
                   AND a.shift_type_id = ss.shift_type_id
                   AND a.deleted_at IS NULL
-            LEFT JOIN admission_list al
-                   ON al.admission_list_id = a.admission_list_id
-                  AND al.ward IN ${nurse(group.codes)}
-            WHERE a.admission_shift_daily_record IS NULL OR al.admission_list_id IS NOT NULL
             GROUP BY ds.record_date, ss.shift_type_id
             ORDER BY ds.record_date, ss.shift_type_id`;
 
@@ -288,7 +294,7 @@ export const getFTEByWard = async (
         // product ทั้งเดือน (N6) — ใช้ค่าของหอกับกลุ่มทั่วไป ต่างจาก C6 ข้างบน
         const productMonth = pct(safeDiv(
             workload(avgGeneral, avgCrisis, params),
-            totalCount(totalStaff) * HOURS_PER_SHIFT));
+            staffEquivalent(totalStaff) * HOURS_PER_SHIFT));
 
         /*
           ค่าเวรและค่า OT อ่านจาก staff_position_rates ไม่ฝังตัวเลขไว้ในโค้ด

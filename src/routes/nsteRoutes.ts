@@ -13,8 +13,8 @@ export const nsteRoutes = new Elysia({ prefix: '/api/v1/nste' })
         detail: { summary: 'สิทธิ์ของผู้ใช้ (พยาบาล / Case Manager / แอดมิน) และรหัสสาเหตุความล่าช้า D01–D99' },
     })
     .get('/candidates', listNsteCandidates, {
-        query: t.Object({ date: t.String() }),
-        detail: { summary: 'visit ในวันที่เลือกที่สั่ง hs Troponin I (OPD/ER) หรือได้รหัส R07.4/I20.0/I21.4 — เสนอให้เปิดเคส (พยาบาล/CM)' },
+        query: t.Object({ date: t.Optional(t.String()), from: t.Optional(t.String()), to: t.Optional(t.String()) }),
+        detail: { summary: 'visit ในวันที่ (date) หรือช่วงวัน (from/to ไม่เกิน 31 วัน) ที่สั่ง hs Troponin I (OPD/ER) หรือได้รหัส R07.4/I20.0/I21.4 — เสนอให้เปิดเคส (พยาบาล/CM)' },
     })
     .get('/candidates/:vn', previewNsteCandidate, {
         params: t.Object({ vn: t.String({ pattern: '^[0-9]{1,20}$' }) }),

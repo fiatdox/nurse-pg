@@ -2,7 +2,7 @@ import { nurse } from '../db';
 import { resolveGroups } from '../utils/userGroup';
 import { tasksOf } from '../utils/specialTask';
 import { sanitizeHTML } from '../utils/sanitize';
-import { candidatesOn, visitForCase, namesOf, caseSnapshot, minutesDiff, analyticsHis, type CaseSnapshot } from '../utils/nsteHis';
+import { candidatesOn, visitForCase, namesOf, caseSnapshot, minutesDiff, analyticsHis, type CaseSnapshot, type Candidate } from '../utils/nsteHis';
 import {
     STEP_CODES, STEP_STATUS, STEP_WRITER, DELAY_CODES, isStepCode, cleanStepData, type StepCode, type StepStatus,
 } from '../utils/nsteSteps';
@@ -71,14 +71,37 @@ export const getNsteAccess = async ({ set, user }: Ctx) => {
     };
 };
 
-/** รายชื่อที่ระบบเสนอให้เปิดเคสในวันที่เลือก (ตัดที่เปิดแล้วออก แต่บอกเลขเคสไว้) */
+/** ดึงรายชื่อเสนอเปิดเคสได้ไม่เกินกี่วันต่อครั้ง — ทุกวันต้องคิวรี HIS แยก */
+const CANDIDATE_MAX_DAYS = 31;
+
+/**
+ * รายชื่อที่ระบบเสนอให้เปิดเคสในวันที่หรือช่วงวันที่เลือก (บอกเลขเคสของรายที่เปิดแล้ว)
+ * รับได้ทั้ง date=YYYY-MM-DD (วันเดียว แบบเดิม) หรือ from/to (ช่วงวัน ไม่เกิน 31 วัน)
+ */
 export const listNsteCandidates = async ({ query, set, user }: Ctx) => {
     const a = await access(user);
     if (!a?.canNurse) return fail(set, 403, 'เฉพาะพยาบาลและ Case Manager');
-    const date = String(query?.date ?? '');
-    if (!ISO.test(date)) return fail(set, 400, 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD');
+    const from = String(query?.from ?? query?.date ?? ''), to = String(query?.to ?? query?.date ?? '');
+    if (!ISO.test(from) || !ISO.test(to) || from > to) return fail(set, 400, 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD และวันเริ่มต้องไม่หลังวันสิ้นสุด');
+    const days: string[] = [];
+    for (let t = Date.parse(to); t >= Date.parse(from); t -= 864e5) days.push(new Date(t).toISOString().slice(0, 10));
+    if (days.length > CANDIDATE_MAX_DAYS) return fail(set, 400, `เลือกช่วงได้ไม่เกิน ${CANDIDATE_MAX_DAYS} วัน`);
     try {
-        const list = await candidatesOn(date);
+        // ทีละ 4 วัน ไม่ยิง HIS พร้อมกันทั้งเดือน · days เรียงใหม่ไปเก่า ผลจึงเรียงวันล่าสุดก่อน
+        const perDay: Candidate[][] = [];
+        for (let i = 0; i < days.length; i += 4) perDay.push(...await Promise.all(days.slice(i, i + 4).map(candidatesOn)));
+        /*
+          visit เดียวกันอาจขึ้นได้ 2 วัน: วันที่มา และวันถัดไปถ้ารับไว้แล้วสั่ง Troponin ทาง IPD (นับภายใน 1 วันหลังรับ)
+          รวมเหลือแถวเดียวต่อ VN โดยเก็บรายที่สั่ง Troponin ครั้งแรกเร็วที่สุด แล้วเรียงตามเวลามาถึงล่าสุดก่อน
+        */
+        const byVn = new Map<string, Candidate>();
+        const firstAt = (c: Candidate) => c.trop_first?.order_at ?? '9999';
+        for (const c of perDay.flat()) {
+            const cur = byVn.get(c.vn);
+            if (!cur || firstAt(c) < firstAt(cur)) byVn.set(c.vn, c);
+        }
+        const when = (c: Candidate) => c.arrive_at ?? c.visit_date;
+        const list = [...byVn.values()].sort((x, y) => when(y).localeCompare(when(x)));
         let opened = new Map<string, number>();
         if (list.length) {
             const rows = await nurse`SELECT case_id, vn FROM nste_cases WHERE vn IN ${nurse(list.map(c => c.vn))}`;

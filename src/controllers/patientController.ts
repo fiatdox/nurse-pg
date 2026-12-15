@@ -1,6 +1,7 @@
 import { upsertShiftDailyRecord, softDeleteShiftDailyRecord } from '../utils/shiftDailyRecord';
 import { Context } from 'elysia';
 import { bodyColumnsReady, parseBodyInput, registerBodyOf, rowBodyOf, hisBodyOf } from '../utils/bodyMeasure';
+import { parseScreenInput, screenOf, screenTableReady, upsertScreen } from '../utils/nutritionScreen';
 import { his, nurse } from '../db';
 import { RowDataPacket } from 'mysql2';
 import { sanitizeHTML } from '../utils/sanitize';
@@ -334,7 +335,7 @@ export const getDischargedPatientByWard = async ({ body, set }: Context) => {
 
 // ฟังก์ชันสำหรับลงทะเบียนผู้ป่วยใหม่
 // หมายเหตุ: ดึง AN จาก HIS (MySQL) แต่บันทึกลง admission_list ที่ฐาน PostgreSQL
-export const registerPatient = async ({ body, set }: Context) => {
+export const registerPatient = async ({ body, set, user }: Context & { user?: { username?: string } | null }) => {
     const {
         an,
         hn,
@@ -353,13 +354,28 @@ export const registerPatient = async ({ body, set }: Context) => {
         weight_kg,
         height_cm,
         body_measure_source,
+        nutrition_screen,
     } = body as any;
 
     /* น้ำหนัก/ส่วนสูงแรกรับ (ไม่บังคับ) ให้งานโภชนาการใช้ต่อ */
     const bodyIn = parseBodyInput(weight_kg, height_cm, body_measure_source);
     if ('error' in bodyIn) { set.status = 400; return { success: false, message: bodyIn.error }; }
     const { w, h, src } = bodyIn;
+    /* น้ำหนัก/ส่วนสูงบังคับกรอก (เมื่อฐานข้อมูลพร้อมเก็บ) */
+    if ((w === null || h === null) && await bodyColumnsReady()) {
+        set.status = 400;
+        return { success: false, message: 'กรุณากรอกน้ำหนักและส่วนสูง' };
+    }
     const saveBody = (w !== null || h !== null) && await bodyColumnsReady();
+
+    /* คัดกรองภาวะโภชนาการ: บังคับตอบครั้งแรกของ AN · รับย้าย (AN เดิมเคยตอบแล้ว) ไม่ต้องส่งมา */
+    const screenIn = parseScreenInput(nutrition_screen);
+    if (screenIn && 'error' in screenIn) { set.status = 400; return { success: false, message: screenIn.error }; }
+    const screenReady = await screenTableReady();
+    if (screenReady && !screenIn && !(await screenOf(String(an)))) {
+        set.status = 400;
+        return { success: false, message: 'กรุณาตอบแบบคัดกรองภาวะโภชนาการ (รับเป็นผู้ป่วยในครั้งแรกของ AN นี้)' };
+    }
 
     try {
         // --- ตรวจสอบว่า AN มีอยู่จริงในฐานข้อมูล HIS (MySQL) ---
@@ -406,6 +422,9 @@ export const registerPatient = async ({ body, set }: Context) => {
             if (inserted.length === 0) {
                 throw new Error('Failed to retrieve patient details after registration.');
             }
+            if (screenIn && screenReady) {
+                await upsertScreen(sql as any, String(an), screenIn, user?.username ?? null, inserted[0].admission_list_id, ward ?? null);
+            }
             if (saveBody) {
                 const withBody = await sql`
                     UPDATE admission_list
@@ -439,7 +458,7 @@ export const registerPatient = async ({ body, set }: Context) => {
     }
 };
 
-export const updatePatient = async ({ body, set }: Context) => {
+export const updatePatient = async ({ body, set, user }: Context & { user?: { username?: string } | null }) => {
     const {
         admission_list_id,
         patient_name,
@@ -456,21 +475,37 @@ export const updatePatient = async ({ body, set }: Context) => {
         weight_kg,
         height_cm,
         body_measure_source,
+        nutrition_screen,
     } = body as any;
+
+    /* คัดกรองภาวะโภชนาการ: แก้เฉพาะเมื่อส่งมา (ของทั้ง AN) */
+    const screenIn = parseScreenInput(nutrition_screen);
+    if (screenIn && 'error' in screenIn) { set.status = 400; return { success: false, message: screenIn.error }; }
+    const saveScreen = !!screenIn && await screenTableReady();
 
     /* น้ำหนัก/ส่วนสูง: แก้เฉพาะเมื่อหน้าเว็บส่งช่องนี้มา (หน้าเก่าที่ไม่ส่ง = คงค่าเดิม) · ส่ง null = ลบค่า */
     const touchBody = weight_kg !== undefined || height_cm !== undefined;
     const bodyIn = parseBodyInput(weight_kg, height_cm, body_measure_source);
     if ('error' in bodyIn) { set.status = 400; return { success: false, message: bodyIn.error }; }
     const saveBody = touchBody && await bodyColumnsReady();
+    /* น้ำหนัก/ส่วนสูงบังคับกรอก — ส่งมาแล้วห้ามว่าง */
+    if (saveBody && !('error' in bodyIn) && (bodyIn.w === null || bodyIn.h === null)) {
+        set.status = 400;
+        return { success: false, message: 'กรุณากรอกน้ำหนักและส่วนสูง' };
+    }
 
     try {
         const existing = await nurse`
-            SELECT admission_list_id FROM admission_list WHERE admission_list_id = ${admission_list_id} LIMIT 1
+            SELECT admission_list_id, an, ward FROM admission_list WHERE admission_list_id = ${admission_list_id} LIMIT 1
         `;
         if (existing.length === 0) {
             set.status = 404;
             return { success: false, message: 'Patient admission not found.' };
+        }
+        /* คัดกรองภาวะโภชนาการบังคับ: AN ที่ยังไม่เคยตอบ (รับไว้ก่อนมีระบบนี้) ต้องตอบก่อนบันทึก */
+        if (!screenIn && existing[0].an && await screenTableReady() && !(await screenOf(String(existing[0].an)))) {
+            set.status = 400;
+            return { success: false, message: 'กรุณาตอบแบบคัดกรองภาวะโภชนาการ' };
         }
 
         const updated = await nurse`
@@ -494,6 +529,9 @@ export const updatePatient = async ({ body, set }: Context) => {
                 UPDATE admission_list
                 SET weight_kg = ${bodyIn.w}, height_cm = ${bodyIn.h}, body_measure_source = ${bodyIn.src}
                 WHERE admission_list_id = ${admission_list_id}`;
+        }
+        if (saveScreen && screenIn && existing[0].an) {
+            await upsertScreen(nurse, String(existing[0].an), screenIn, user?.username ?? null, Number(admission_list_id), existing[0].ward ?? null);
         }
 
         const updatedPatient = updated[0];
@@ -1230,16 +1268,21 @@ export const getBodyMeasure = async ({ params, query, set }: Context) => {
     if (!an || an.length > 20) { set.status = 400; return { success: false, message: 'กรุณาระบุ AN' }; }
     /* ?id=admission_list_id → ส่งค่าของแถวนั้นมาด้วย (หน้าแก้ไขการรับเข้า) */
     const id = Number((query as { id?: string } | undefined)?.id);
-    const [reg, hisVal, row] = await Promise.allSettled([
-        registerBodyOf(an), hisBodyOf(an), Number.isInteger(id) && id > 0 ? rowBodyOf(id, an) : Promise.resolve(null),
+    const [reg, hisVal, row, screen] = await Promise.allSettled([
+        registerBodyOf(an), hisBodyOf(an), Number.isInteger(id) && id > 0 ? rowBodyOf(id, an) : Promise.resolve(null), screenOf(an),
     ]);
+    if (screen.status === 'rejected') console.error('Nutrition screen error:', screen.reason);
     if (reg.status === 'rejected') console.error('Body measure (register) error:', reg.reason);
     if (hisVal.status === 'rejected') console.error('Body measure (HIS) error:', hisVal.reason);
     if (row.status === 'rejected') console.error('Body measure (row) error:', row.reason);
     return {
         success: true,
         ready: await bodyColumnsReady(),
+        /* false = ยังไม่รัน sql/2026-12-15_admission_nutrition_screen.sql (หน้าเว็บไม่บังคับตอบ) */
+        screen_ready: await screenTableReady(),
         data: {
+            /* คำตอบคัดกรองภาวะโภชนาการของ AN นี้ (null = ยังไม่เคยตอบ) */
+            screen: screen.status === 'fulfilled' ? screen.value : null,
             register: reg.status === 'fulfilled' ? reg.value : null,
             his: hisVal.status === 'fulfilled' ? hisVal.value : null,
             row: row.status === 'fulfilled' ? row.value : null,

@@ -2,7 +2,7 @@ import { nurse } from '../db';
 import { sanitizeHTML } from '../utils/sanitize';
 import { wardUnits, groupInfo, type WardGroup } from '../utils/wardGroup';
 import {
-    HOURS_PER_SHIFT, emptyStaff, regularCount, totalCount, workload, fteOf, typeWorkload,
+    HOURS_PER_SHIFT, OT4_HOURS, emptyStaff, regularCount, totalCount, staffEquivalent, workload, fteOf, typeWorkload,
     type ShiftStaff, type Params,
 } from '../utils/fte';
 import { careLevelFlow } from './dashboardController';
@@ -42,7 +42,6 @@ const histIdx = (prod: number) => {
 
 /** ชั่วโมงขึ้นเวรต่อคน (08-16 / 16-24 / 00-08) และ OT ครึ่งเวร — ใช้กับตารางชั่วโมงรายบุคคล */
 const SHIFT_HOURS = 8;
-const OT4_HOURS = 4;
 /** มาตรฐานชั่วโมงทำงานต่อเดือน (~22 วัน × 8 ชม.) เท่ากับที่หน้าเดิมใช้ */
 const MONTHLY_HOURS_STANDARD = 176;
 const DAYS_PER_MONTH = 365.25 / 12;
@@ -115,6 +114,8 @@ const ratio = (a: number, b: number) => (b > 0 ? a / b : null);
 const addCell = (a: Acc, c: Cell, p: Params, weight: number) => {
     const patients = c.general + c.crisis;
     const total = totalCount(c.staff);
+    // กำลังคนเทียบเวรเต็ม (OT 4 ชม. = 4/7 คน) ใช้กับ product และช่องที่ขาด ส่วน total ยังเป็นหัวคน
+    const equiv = staffEquivalent(c.staff);
     const regular = regularCount(c.staff);
     const ot8 = c.staff.ot8_rn + c.staff.ot8_tn + c.staff.ot8_pn;
     const ot4 = c.staff.ot4_rn + c.staff.ot4_tn + c.staff.ot4_pn;
@@ -139,13 +140,13 @@ const addCell = (a: Acc, c: Cell, p: Params, weight: number) => {
     a.regular += regular;
     a.total += total;
     a.shortfall += Math.max(0, fte - regular);
-    a.uncovered += Math.max(0, fte - total);
+    a.uncovered += Math.max(0, fte - equiv);
     a.excess += Math.max(0, regular - fte);
 
     if (total === 0) { a.noStaff++; return; }
 
     const need = workload(c.general, c.crisis, p) * weight;
-    const have = total * HOURS_PER_SHIFT;
+    const have = equiv * HOURS_PER_SHIFT;
     a.measured++;
     a.need += need;
     a.needType += typeWorkload(c.types, p);

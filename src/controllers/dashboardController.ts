@@ -256,15 +256,17 @@ export const getShiftSeverityDistribution = async ({ body, set }: Context) => {
             FROM generate_series(${from}::date, ${to}::date, INTERVAL '1 day') AS ds(d)
             CROSS JOIN admission_change_shift_types acst
             CROSS JOIN admission_severity_level sl
-            LEFT JOIN admission_shift_daily_record adr
+            -- กรองหอในวงเล็บก่อน ถ้ากรองด้วย WHERE หลัง LEFT JOIN ช่องที่หออื่นมีข้อมูลแต่หอนี้ไม่มีจะหายไปทั้งแถว
+            LEFT JOIN (
+                admission_shift_daily_record adr
+                JOIN admission_list al
+                  ON al.admission_list_id = adr.admission_list_id
+                 AND al.ward IN ${nurse(codes)}
+            )
                    ON adr.record_date = ds.d
                   AND adr.shift_type_id = acst.admission_change_shift_type_id
                   AND adr.severity_level_id = sl.severity_level_id
                   AND adr.deleted_at IS NULL
-            LEFT JOIN admission_list al
-                   ON al.admission_list_id = adr.admission_list_id
-                  AND al.ward IN ${nurse(codes)}
-            WHERE adr.admission_list_id IS NULL OR al.admission_list_id IS NOT NULL
             GROUP BY ds.d, acst.admission_change_shift_type_id, acst.shift_name,
                      sl.severity_level_id, sl.severity_level_name, sl.acuity_level_name
             ORDER BY ds.d, acst.admission_change_shift_type_id, sl.severity_level_id

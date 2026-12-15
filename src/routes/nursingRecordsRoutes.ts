@@ -1,6 +1,7 @@
 import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import { getRecordsAnalytics } from '../controllers/recordsAnalyticsController';
+import { getQualityDashboard } from '../controllers/qualityDashboardController';
 import { getGraphicSheet, saveGraphicShift, saveGraphicDaily, saveGraphicFte } from '../controllers/graphicSheetController';
 import { getMonitorVitals } from '../controllers/monitorVitalController';
 import {
@@ -285,6 +286,13 @@ export const nursingRecordsRoutes = new Elysia({ prefix: '/api/v1/nursing-record
             wards: t.Optional(t.Array(t.String(), { maxItems: 100 })),
         }),
         detail: { summary: 'วิเคราะห์บันทึกทางการพยาบาล: NEWS2 การตอบสนอง ช่องว่างการวัด รหัส NANDA/NIC/NOC Focus list คัดกรองแรกรับ ความปวด' },
+    })
+    .post('/quality', getQualityDashboard, {
+        body: t.Object({
+            date_from: t.String(), date_to: t.String(),
+            wards: t.Optional(t.Array(t.String(), { maxItems: 100 })),
+        }),
+        detail: { summary: 'ตัวชี้วัดคุณภาพ (HA) และความครบถ้วนของการบันทึก ตามรอบที่ควรประเมิน รายหอ และรายผู้ป่วยที่ยังขาด' },
     })
 
     // ---------- แบบประเมินความปวด ----------

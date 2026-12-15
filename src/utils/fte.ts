@@ -60,9 +60,23 @@ export const addStaff = (a: ShiftStaff, b: ShiftStaff): ShiftStaff => ({
  */
 export const regularCount = (s: ShiftStaff) => s.rn + s.tn + s.pn;
 
-/** คนทั้งหมดรวม OT — ตัวหารของ product ทั้งสองตัว (คอลัมน์ N และ U) */
+/** หัวคนทั้งหมดรวม OT — ใช้แสดงจำนวนคน ไม่ใช่ตัวหารของ product (ดู staffEquivalent) */
 export const totalCount = (s: ShiftStaff) =>
     s.rn + s.tn + s.pn + s.ot8_rn + s.ot8_tn + s.ot8_pn + s.ot4_rn + s.ot4_tn + s.ot4_pn;
+
+/** ชั่วโมงทำงานของ OT ครึ่งเวร */
+export const OT4_HOURS = 4;
+
+/**
+ * กำลังคนเทียบเป็นเวรเต็ม — ตัวหารของ product ทั้งสองตัว (คอลัมน์ N และ U)
+ *
+ * OT 4 ชม. ทำงานไม่ถึงเวร นับเป็น 4/7 คน ไม่ใช่ 1 คน
+ * เดิมนับเต็มคน ตัวหารจึงเกินไป 3 ชม. ต่อคน product ของเวรที่มี OT ครึ่งเวรต่ำกว่าความจริง
+ * ไฟล์ต้นฉบับไม่มีช่อง OT 4 ชม. จึงไม่มีสูตรเดิมให้เทียบ (ผู้ใช้เลือก 4/7 เมื่อ 14 ธ.ค. 2569)
+ */
+export const staffEquivalent = (s: ShiftStaff) =>
+    s.rn + s.tn + s.pn + s.ot8_rn + s.ot8_tn + s.ot8_pn
+    + (s.ot4_rn + s.ot4_tn + s.ot4_pn) * (OT4_HOURS / HOURS_PER_SHIFT);
 
 export const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -94,7 +108,7 @@ export const fteOf = (ptGeneral: number, ptCrisis: number, weight: number, p: Pa
 
 /** product = ภาระงานที่ต้องการ เทียบกับกำลังที่ใส่ลงไปจริง คิดเป็นร้อยละ (คอลัมน์ N) */
 export const productOf = (ptGeneral: number, ptCrisis: number, weight: number, staff: ShiftStaff, p: Params) =>
-    productOfHours(workload(ptGeneral, ptCrisis, p), weight, totalCount(staff));
+    productOfHours(workload(ptGeneral, ptCrisis, p), weight, staffEquivalent(staff));
 
 /** ชั่วโมงการพยาบาลต่อเวรตามประเภทผู้ป่วย 1-5 — ตัวตั้งของ product ตามประเภท */
 export const typeWorkload = (types: number[], p: Params) =>
@@ -102,7 +116,7 @@ export const typeWorkload = (types: number[], p: Params) =>
 
 /** product ที่คิดจากประเภทผู้ป่วย 1-5 แทนจำนวนหัว (คอลัมน์ U) */
 export const productByTypeOf = (types: number[], staff: ShiftStaff, p: Params) =>
-    safeDiv(typeWorkload(types, p), totalCount(staff) * HOURS_PER_SHIFT);
+    safeDiv(typeWorkload(types, p), staffEquivalent(staff) * HOURS_PER_SHIFT);
 
 /*
   ───── หน่วยงานที่ไม่ใช่หอผู้ป่วย (ER · ห้องผ่าตัด · วิสัญญี · ห้องคลอด · OPD) ─────

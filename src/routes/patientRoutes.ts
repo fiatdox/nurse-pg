@@ -24,6 +24,13 @@ import {
 
 const nullableString = t.Optional(t.Union([t.String(), t.Null()]));
 const nullableNumber = t.Optional(t.Union([t.Number(), t.Null()]));
+/* คัดกรองภาวะโภชนาการตอนรับเข้า (1 ชุดต่อ AN) */
+const nutritionScreen = t.Optional(t.Union([t.Null(), t.Object({
+    weight_loss_6m: t.Boolean(),
+    intake_less_7d: t.Boolean(),
+    critical_illness: t.Boolean(),
+    weight_method: t.Union([t.Literal('weighed'), t.Literal('asked'), t.Literal('estimated')]),
+})]));
 const nullableNumOrStr = t.Optional(t.Union([t.Number(), t.String(), t.Null()]));
 
 export const patientRoutes = new Elysia({ prefix: '/api/v1/patients' })
@@ -72,7 +79,8 @@ export const patientRoutes = new Elysia({ prefix: '/api/v1/patients' })
             /* น้ำหนัก/ส่วนสูงแรกรับ ให้งานโภชนาการใช้ต่อ (เก็บเมื่อรัน sql/2026-12-09_admission_body_measure.sql แล้ว) */
             weight_kg: nullableNumber,
             height_cm: nullableNumber,
-            body_measure_source: nullableString
+            body_measure_source: nullableString,
+            nutrition_screen: nutritionScreen
         })
     })
     .get('/body-measure/:an', getBodyMeasure, {
@@ -94,7 +102,8 @@ export const patientRoutes = new Elysia({ prefix: '/api/v1/patients' })
             incharge_doctor: nullableString,
             weight_kg: nullableNumber,
             height_cm: nullableNumber,
-            body_measure_source: nullableString
+            body_measure_source: nullableString,
+            nutrition_screen: nutritionScreen
         })
     })
 

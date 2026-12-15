@@ -219,10 +219,15 @@ export const visitForCase = async (vn: string) => {
         `SELECT o.vn, o.hn, o.an, DATE_FORMAT(o.vstdate, '%Y-%m-%d') AS vstdate, TIME_FORMAT(o.vsttime, '%H:%i') AS vsttime,
                 DATE_FORMAT(e.enter_er_time, '%Y-%m-%d %H:%i') AS er_at,
                 (SELECT GROUP_CONCAT(DISTINCT d.icd10) FROM ovstdiag d WHERE d.vn = o.vn AND d.icd10 IN (?)) AS codes,
-                EXISTS (SELECT 1 FROM lab_head h JOIN lab_order lo ON lo.lab_order_number = h.lab_order_number
-                        WHERE h.vn = o.vn AND lo.lab_items_code IN (?)) AS has_trop
+                (EXISTS (SELECT 1 FROM lab_head h JOIN lab_order lo ON lo.lab_order_number = h.lab_order_number
+                         WHERE h.vn = o.vn AND lo.lab_items_code IN (?))
+                 /* เกณฑ์เดียวกับ candidatesOn: รับไว้แล้วสั่ง Troponin ทาง IPD (lab_head.vn = AN) ภายใน 1 วันหลังรับ */
+                 OR EXISTS (SELECT 1 FROM ipt i JOIN lab_head h ON h.vn = i.an AND h.department = 'IPD'
+                            JOIN lab_order lo ON lo.lab_order_number = h.lab_order_number
+                            WHERE i.vn = o.vn AND lo.lab_items_code IN (?)
+                              AND DATEDIFF(h.order_date, i.regdate) BETWEEN 0 AND 1)) AS has_trop
          FROM ovst o LEFT JOIN er_regist e ON e.vn = o.vn
-         WHERE o.vn = ? LIMIT 1`, [TARGET_ICD, TROP_CODES, vn]);
+         WHERE o.vn = ? LIMIT 1`, [TARGET_ICD, TROP_CODES, TROP_CODES, vn]);
     if (!r.length) return null;
     const v = r[0];
     const codes = String(v.codes ?? '').split(',').filter(Boolean);

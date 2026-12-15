@@ -14,9 +14,9 @@ import {
     getTrayLabels,
     getDailyFoodSummary,
     getDailyTypeSummary,
-    receiveFoodOrders,
-    approveFoodOrders
+    receiveFoodOrders
 } from '../controllers/nutritionController';
+import { getFoodAudit } from '../controllers/foodAuditController';
 import {
     listFoodItems,
     createFoodItems,
@@ -91,6 +91,10 @@ export const nutritionRoutes = new Elysia({ prefix: '/api/v1/nutrition' })
     .get('/access', getNutritionAccess, {
         detail: { summary: 'สิทธิ์งานโภชนาการของผู้ใช้ที่ล็อกอินอยู่ ใช้ตัดสินว่าจะแสดงเมนูไหม' }
     })
+    .post('/food-audit', getFoodAudit, {
+        body: t.Object({ date: t.String(), scope: t.Optional(t.Union([t.Literal('night'), t.Literal('day')])) }),
+        detail: { summary: 'ตรวจรายการสั่งอาหารนอกเวลา (หลัง 16.00 น.) ที่ผิดปกติ — เฉพาะงานโภชนาการ' }
+    })
     .post('/daily-summary', getDailyFoodSummary, {
         body: t.Object({ date: t.String() }),
         detail: { summary: 'สรุปรายการอาหารประจำวัน แยกตามมื้อ หอผู้ป่วย และเมนู' }
@@ -110,15 +114,6 @@ export const nutritionRoutes = new Elysia({ prefix: '/api/v1/nutrition' })
             ward: t.Optional(t.Union([t.String(), t.Null()]))
         }),
         detail: { summary: 'รายการสำหรับพิมพ์ฉลากติดถาดอาหาร เรียงตามหอผู้ป่วยและเตียง' }
-    })
-    .post('/approve-orders', approveFoodOrders, {
-        body: t.Object({
-            ward: t.String(),
-            date: t.String(),
-            meal: t.Number(),
-            undo: t.Optional(t.Boolean())
-        }),
-        detail: { summary: 'อนุมัติรายการอาหารให้ส่งต่อบริษัทผู้รับจ้าง รายหอต่อมื้อ (undo = ถอนการอนุมัติ)' }
     })
     .post('/receive-orders', receiveFoodOrders, {
         body: t.Object({

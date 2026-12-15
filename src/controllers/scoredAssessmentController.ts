@@ -54,6 +54,23 @@ const MH_TOOLS: Record<string, { n: number; values: number[] }> = {
     '9Q': { n: 9, values: [0, 1, 2, 3] },
 };
 
+/** ประเภทผู้ป่วย (ตามแบบฟอร์ม PI ของโรงพยาบาล) */
+const PATIENT_TYPES = ['OBS', 'GYNE', 'MED', 'ONCO', 'GEN SURG', 'URO', 'ORTHO', 'PLASTIC', 'NEURO', 'EYE', 'ENT', 'PED', 'OTHER'];
+/** Stage แผลกดทับ: U = Unstageable · D = Deep Tissue Pressure Injury */
+const PI_STAGES: Record<string, string> = { '1': 'Stage 1', '2': 'Stage 2', '3': 'Stage 3', '4': 'Stage 4', U: 'Unstageable', D: 'DTPI' };
+
+/**
+ * ระดับ Alert ของ Braden — คะแนนร่วมกับแผลที่พบ
+ * แดง: ≤9 หรือแผล Stage 2–4 / Unstageable / DTPI · ส้ม: 10–12 หรือแผล Stage 1 · เหลือง 13–14 · ฟ้า 15–18 · เขียว ≥19
+ */
+export const bradenAlert = (total: number, stage: string | null) => {
+    if (total <= 9 || (stage && stage !== '1')) return 'RED';
+    if (total <= 12 || stage === '1') return 'ORANGE';
+    if (total <= 14) return 'YELLOW';
+    if (total <= 18) return 'BLUE';
+    return 'GREEN';
+};
+
 const oneOf = (v: unknown, list: string[], label: string): string | null | Error => {
     const s = String(v ?? '').trim();
     if (!s) return null;
@@ -65,9 +82,39 @@ export const SCORED: Record<string, ScoredType> = {
         type: 'braden', title: 'Braden Scale',
         items: () => BRADEN,
         level: t => (t <= 9 ? 'very_high' : t <= 12 ? 'high' : t <= 14 ? 'moderate' : t <= 18 ? 'mild' : 'no_risk'),
-        details: () => ({}),
+        details: p => {
+            const patientType = oneOf(p.patient_type, PATIENT_TYPES, 'ประเภทผู้ป่วย');
+            if (patientType instanceof Error) return patientType.message;
+            const found = p.pi_found === true || p.pi_found === 'yes';
+            const stage = found ? oneOf(p.pi_stage, Object.keys(PI_STAGES), 'Stage ของแผลกดทับ') : null;
+            if (stage instanceof Error) return stage.message;
+            if (found && !stage) return 'พบแผลกดทับ กรุณาเลือก Stage';
+            const total = Object.keys(BRADEN).reduce((sum, k) => sum + (Number(p[k]) || 0), 0);
+            return {
+                patient_type: patientType,
+                pi_found: found,
+                pi_stage: stage,
+                pi_location: found ? text(p.pi_location, 200) : null,
+                risk_other: text(p.risk_other, 500),
+                alert_level: bradenAlert(total, stage),
+            };
+        },
         interventionsField: 'interventions',
-        present: items => Object.fromEntries(Object.keys(BRADEN).map(k => [k, Number(items[k] ?? 0)])),
+        present: (items, details) => {
+            const total = Object.keys(BRADEN).reduce((sum, k) => sum + Number(items[k] ?? 0), 0);
+            const stage = typeof details.pi_stage === 'string' ? details.pi_stage : null;
+            const str = (v: unknown) => (typeof v === 'string' ? sanitizeHTML(v) : null);
+            return {
+                ...Object.fromEntries(Object.keys(BRADEN).map(k => [k, Number(items[k] ?? 0)])),
+                patient_type: str(details.patient_type),
+                pi_found: details.pi_found === true,
+                pi_stage: stage,
+                pi_location: str(details.pi_location),
+                risk_other: str(details.risk_other),
+                /* ใบเก่าก่อนมีระดับ Alert ไม่มีค่าเก็บไว้ — คิดจากคะแนนแทน */
+                alert_level: typeof details.alert_level === 'string' ? details.alert_level : bradenAlert(total, stage),
+            };
+        },
     },
     gcs: {
         type: 'gcs', title: 'GCS',

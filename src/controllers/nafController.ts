@@ -1,6 +1,7 @@
 import type { Context } from 'elysia';
 import { nurse } from '../db';
 import { registerBodyOf, hisBodyOf } from '../utils/bodyMeasure';
+import { screenOf } from '../utils/nutritionScreen';
 import { resolveActor, toLocalDate } from '../utils/nursingRecord';
 import { fmtLocal } from '../utils/recordIntegrity';
 import {
@@ -246,12 +247,14 @@ export const deleteNaf = async ({ params, body, set, user }: Context & { user: u
  * น้ำหนัก ส่วนสูง BMI ไว้เติมในฟอร์ม NAF
  * - register: ที่พยาบาลลงตอนรับเข้า (หน้า /ipd/register) — ใช้ก่อน
  * - his: ซักประวัติใน HIS (opdscreen ของ visit ที่ผูกกับ AN)
+ * - screen: คัดกรองภาวะโภชนาการตอนรับเข้า (แสดงให้ทราบในการประเมินครั้งที่ 1)
  * ฟิลด์ระดับบนสุด (weight_kg / height_cm / bmi / vstdate) คงไว้เป็นค่าจาก HIS ให้หน้าจอรุ่นเดิมใช้ได้
  */
 export const getNafHisVitals = async ({ params, set }: Context) => {
     const an = String((params as { an?: string }).an ?? '').trim();
     if (!an || an.length > 20) return fail(set, 400, 'กรุณาระบุ AN');
-    const [reg, hisVal] = await Promise.allSettled([registerBodyOf(an), hisBodyOf(an)]);
+    const [reg, hisVal, scr] = await Promise.allSettled([registerBodyOf(an), hisBodyOf(an), screenOf(an)]);
+    if (scr.status === 'rejected') console.error('NAF admission screen error:', scr.reason);
     if (reg.status === 'rejected') console.error('NAF register body error:', reg.reason);
     if (hisVal.status === 'rejected') console.error('NAF HIS vitals error:', hisVal.reason);
     if (reg.status === 'rejected' && hisVal.status === 'rejected') {
@@ -265,6 +268,7 @@ export const getNafHisVitals = async ({ params, set }: Context) => {
             weight_kg: h?.weight_kg ?? null, height_cm: h?.height_cm ?? null, bmi: h?.bmi ?? null, vstdate: h?.vstdate ?? null,
             his: h,
             register: reg.status === 'fulfilled' ? reg.value : null,
+            screen: scr.status === 'fulfilled' ? scr.value : null,
         },
     };
 };

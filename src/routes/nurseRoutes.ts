@@ -10,6 +10,7 @@ import {
     getStaffOnDutyByDate
 } from '../controllers/nurseController';
 import { getFTEByWard } from '../controllers/fteController';
+import { getFteCell, setFteCell } from '../controllers/fteCellController';
 import { generateSchedule } from '../controllers/autoScheduleController';
 
 export const nurseRoutes = new Elysia({ prefix: '/api/v1/nurse' })
@@ -75,4 +76,16 @@ export const nurseRoutes = new Elysia({ prefix: '/api/v1/nurse' })
             ward: t.String(),
             month: t.String()
         })
+    })
+    /** หน้า FTE: กดช่องจำนวนคนแล้วเลือกคนลงเวรได้ทันที */
+    .post('/fte-cell', getFteCell, {
+        body: t.Object({ ward: t.String(), date: t.String(), position: t.String() }),
+        detail: { summary: 'รายชื่อเจ้าหน้าที่ของหน่วยตามตำแหน่ง และเวรของทุกคนในวันนั้น' }
+    })
+    .put('/fte-cell', setFteCell, {
+        body: t.Object({
+            ward: t.String(), date: t.String(), shift_code: t.String(), position: t.String(),
+            staff_ids: t.Array(t.Number(), { maxItems: 100 })
+        }),
+        detail: { summary: 'กำหนดรายชื่อคนในช่องเวร x ตำแหน่ง x ชนิด OT ของวันหนึ่ง' }
     });

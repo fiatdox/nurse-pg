@@ -529,9 +529,8 @@ export const getDailyFoodSummary = async ({ body, set }: { body: { date: string 
         /*
           สถานะรายหอ×มื้อ — ใช้เวลาล่าสุดเป็นตัวแทนของทั้งชุด
 
-          มีสองขั้นที่ต้องดูคู่กัน อนุมัติ (ส่งให้บริษัท) กับ รับมอบ (ตั้งต้นการจ่ายเงิน)
-          นับที่ยังไม่อนุมัติแยกไว้ด้วย เพราะรายการที่หอสั่งเพิ่มหลังอนุมัติไปแล้ว
-          จะค้างอยู่โดยที่บริษัทมองไม่เห็น ต้องมีอะไรบอกให้กดอนุมัติซ้ำ
+          บริษัทเห็นรายการตั้งแต่หอสั่ง งานโภชนาการมีขั้นเดียวคือ ตรวจรับ (ตั้งต้นการจ่ายเงิน)
+          ตรวจรับย้อนหลังได้ — อาหารเช้าสั่งหลังเลิกงานจึงมาตรวจรับในวันถัดไป
         */
         const status = await nurse`
             SELECT
@@ -542,9 +541,6 @@ export const getDailyFoodSummary = async ({ body, set }: { body: { date: string 
                 ,COUNT(*) FILTER (WHERE fo.recieve_order_status = 'Y')::int AS received
                 ,MAX(fo.reciever_name) FILTER (WHERE fo.recieve_order_status = 'Y') AS reciever_name
                 ,TO_CHAR(MAX(fo.recieve_order_datetime), 'DD/MM/YYYY HH24:MI') AS received_at
-                ,COUNT(*) FILTER (WHERE fo.approved_at IS NOT NULL)::int AS approved
-                ,MAX(fo.approved_by_name) FILTER (WHERE fo.approved_at IS NOT NULL) AS approved_by_name
-                ,TO_CHAR(MAX(fo.approved_at), 'DD/MM/YYYY HH24:MI') AS approved_at
             FROM food_orders fo
             LEFT JOIN ward w ON w.his_code = fo.ward
             WHERE fo.order_date = ${date}
@@ -569,10 +565,7 @@ export const getDailyFoodSummary = async ({ body, set }: { body: { date: string 
                     ...r,
                     ward_name: sanitizeHTML(r.ward_name),
                     reciever_name: sanitizeHTML(r.reciever_name),
-                    approved_by_name: sanitizeHTML(r.approved_by_name),
                     pending: r.total - r.received,
-                    // รายการที่หอสั่งเพิ่มหลังกดอนุมัติไปแล้ว บริษัทยังมองไม่เห็นจนกว่าจะกดซ้ำ
-                    unapproved: r.total - r.approved,
                 })),
             },
         };
@@ -736,94 +729,6 @@ export const receiveFoodOrders = async (
         };
     } catch (error) {
         console.error('Receive food orders error:', error);
-        set.status = 500;
-        return { success: false, message: 'Internal Server Error' };
-    }
-};
-
-/**
- * อนุมัติรายการอาหารให้ส่งต่อไปยังบริษัทผู้รับจ้าง
- *
- * บริษัทเห็นเฉพาะรายการที่ผ่านขั้นตอนนี้แล้ว ต่างจากงานโภชนาการที่เห็นทุกรายการ
- * ตั้งแต่หอผู้ป่วยสั่งเข้ามา เพราะรายการดิบยังแก้ไขได้จนถึงเวลาปิดยอด
- * ถ้าให้บริษัทเห็นทันที บริษัทจะตั้งหม้อตามยอดที่ยังไม่นิ่ง
- *
- * ทำทีละ หอ x วัน x มื้อ แบบเดียวกับการรับยอด เพื่อให้คนทำงานใช้จังหวะเดียวกันทั้งสองปุ่ม
- * และถอนคืนได้ด้วย undo เพราะอนุมัติผิดมื้อเป็นเรื่องที่เกิดได้
- *
- * รายการที่หอสั่งเพิ่มหลังอนุมัติจะยังไม่อนุมัติ ต้องกดซ้ำ
- * ตั้งใจให้เป็นแบบนี้ ไม่งั้นใบที่บริษัทพิมพ์ไปแล้วจะไม่ตรงกับยอดในระบบโดยไม่มีใครรู้
- */
-export const approveFoodOrders = async (
-    { body, set, user }: { body: { ward: string, date: string, meal: number, undo?: boolean }, set: any, user?: unknown }
-) => {
-    const { ward, date, meal, undo } = body ?? {};
-
-    if (!ward || !/^\d{4}-\d{2}-\d{2}$/.test(String(date ?? '')) || ![1, 2, 3].includes(Number(meal))) {
-        set.status = 400;
-        return { success: false, message: 'กรุณาระบุ ward, date (YYYY-MM-DD) และ meal (1-3) ให้ถูกต้อง' };
-    }
-
-    const { ok, actor } = await isNutritionStaff(user);
-    if (!ok) {
-        set.status = 403;
-        return { success: false, message: 'เฉพาะเจ้าหน้าที่งานโภชนาการเท่านั้นที่อนุมัติรายการอาหารได้' };
-    }
-
-    try {
-        const actorId = actor?.userId ? Number(actor.userId) : null;
-
-        /*
-          ถอนการอนุมัติไม่ได้ถ้ารับมอบของไปแล้ว
-
-          รับมอบแปลว่าบริษัททำและส่งของมาแล้ว การถอนอนุมัติตอนนั้นจะทำให้
-          รายการหายไปจากใบงานของบริษัทย้อนหลัง ทั้งที่ของมาถึงแล้วและต้องจ่ายเงิน
-        */
-        if (undo) {
-            const received = await nurse`
-                SELECT COUNT(*)::int AS n FROM food_orders
-                WHERE ward = ${ward} AND order_date = ${date} AND meal = ${Number(meal)}
-                  AND cancelled_at IS NULL AND recieve_order_status = 'Y'`;
-            if (Number(received[0]?.n ?? 0) > 0) {
-                set.status = 409;
-                return {
-                    success: false,
-                    message: `ถอนการอนุมัติไม่ได้ เพราะรับมอบไปแล้ว ${received[0].n} รายการ — ถอนการรับก่อน`,
-                };
-            }
-        }
-
-        const result = undo
-            ? await nurse`
-                UPDATE food_orders
-                SET approved_at = NULL, approved_by = NULL, approved_by_name = NULL
-                WHERE ward = ${ward} AND order_date = ${date} AND meal = ${Number(meal)}
-                  AND cancelled_at IS NULL AND approved_at IS NOT NULL
-                RETURNING food_order_id`
-            : await nurse`
-                UPDATE food_orders
-                SET approved_at = NOW(), approved_by = ${actorId}, approved_by_name = ${actor?.fullname ?? null}
-                WHERE ward = ${ward} AND order_date = ${date} AND meal = ${Number(meal)}
-                  AND cancelled_at IS NULL AND approved_at IS NULL
-                RETURNING food_order_id`;
-
-        if (result.length === 0) {
-            set.status = 404;
-            return {
-                success: false,
-                message: undo
-                    ? 'ไม่พบรายการที่อนุมัติไว้ของหอผู้ป่วยและมื้อนี้'
-                    : 'ไม่พบรายการที่ยังไม่ได้อนุมัติของหอผู้ป่วยและมื้อนี้',
-            };
-        }
-
-        return {
-            success: true,
-            message: `${undo ? 'ถอนการอนุมัติ' : 'อนุมัติ'}รายการอาหารเรียบร้อยแล้ว จำนวน ${result.length} รายการ`,
-            data: { affected: result.length },
-        };
-    } catch (error) {
-        console.error('Approve food orders error:', error);
         set.status = 500;
         return { success: false, message: 'Internal Server Error' };
     }
