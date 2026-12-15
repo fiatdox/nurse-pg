@@ -24,8 +24,10 @@ import { holidayRoutes } from "./routes/holidayRoutes";
 import { vendorRoutes } from "./routes/vendorRoutes";
 import { rxOrderRoutes } from "./routes/rxOrderRoutes";
 import { rxRealtimeRoutes, setRealtimeServer } from "./realtime";
+import { orRealtimeRoutes } from "./orRealtime";
 import { startRxRetention } from "./controllers/rxRetentionController";
 import { vendorAdminRoutes } from "./routes/vendorAdminRoutes";
+import { orBookingRoutes } from "./routes/orBookingRoutes";
 
 const app = new Elysia()
   .use(corsMiddleware)
@@ -55,6 +57,7 @@ const app = new Elysia()
           { name: "Rates", description: "อัตราค่าตอบแทนต่อเวร แยกตามกลุ่มตำแหน่ง" },
           { name: "Ward Quotas", description: "อัตรากำลังต่อเวร แยกตามหอผู้ป่วยและกลุ่มตำแหน่ง" },
           { name: "Holidays", description: "วันหยุดขององค์กร (ไม่รวมเสาร์–อาทิตย์)" },
+          { name: "OR Booking", description: "ระบบจองห้องผ่าตัด" },
           { name: "Vendor", description: "บริษัทผู้รับจ้างทำอาหาร เข้าดูยอดของตัวเอง บัญชีแยกจากเจ้าหน้าที่" },
         ],
         components: {
@@ -78,6 +81,7 @@ const app = new Elysia()
   .use(bloodSnackRoutes)
   .use(nsteRoutes)
   .use(specialTaskRoutes)
+  .use(orBookingRoutes)
   .use(nurseRoutes)
   .use(patientRoutes)
   .use(dashboardRoutes)
@@ -97,6 +101,7 @@ const app = new Elysia()
     จะได้ไม่ต้องขอเปิดไฟร์วอลล์เพิ่ม และอยู่โดเมนเดียวกับ REST ทั้งหมด
   */
   .use(rxRealtimeRoutes)
+  .use(orRealtimeRoutes)
 
   /* พอร์ตตั้งใน .env ด้วย PORT ได้ ไม่ตั้ง = 4001 (frontend ใช้ 4002) */
   .listen(Number(process.env.PORT) || 4001);

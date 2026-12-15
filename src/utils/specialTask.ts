@@ -9,6 +9,8 @@ import { nurse } from '../db';
  */
 export const TASKS = {
     nste_cm: { label: 'Case Manager · NSTE-CARE', system: 'NSTE-CARE' },
+    /* ตั้งค่าห้อง/อุปกรณ์/ประเภทเคส/บุคลากร/ทีมของระบบจองห้องผ่าตัด (จองเองได้ทุกคนในกลุ่มงานพยาบาลอยู่แล้ว) */
+    or_manager: { label: 'ผู้ดูแลห้องผ่าตัด · จองห้องผ่าตัด', system: 'จองห้องผ่าตัด' },
 } as const;
 
 export type TaskKey = keyof typeof TASKS;

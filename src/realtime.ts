@@ -62,6 +62,12 @@ export const setRealtimeServer = (s: unknown) => {
     server = s as typeof server;
 };
 
+/** ส่งข้อความเข้าห้อง (topic) จากนอก handler — ใช้ร่วมกับระบบอื่น เช่น จอห้องผ่าตัด */
+export const publishTopic = (topic: string, data: string) => { server?.publish(topic, data); };
+
+/** ตรวจ token ของเจ้าหน้าที่ (คัด token บริษัทผู้รับจ้างออก) → username หรือ null */
+export const verifyStaffToken = async (token: string): Promise<string | null> => verify(token);
+
 const verify = async (token: string): Promise<string | null> => {
     try {
         const { payload } = await jwtVerify(token, new TextEncoder().encode(process.env.JWT_SECRET!));
