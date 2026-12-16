@@ -124,12 +124,15 @@ export const FORM_ROUTES: Record<string, keyof typeof FORMS> = {
 const empty = (v: unknown) => v === null || v === undefined || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
 
 /**
- * แผนผังแผล: [{ no, view, x, y, path? }]
- *   view = มุมมองรูปร่างกาย (front/back/left/right) · x,y = พิกัดหมุดในระบบพิกัดของรูป (กว้าง 200 สูง 480)
- *   path = เส้นรอบแผล [x1,y1,x2,y2,...] ในระบบพิกัดเดียวกัน
+ * แผนผังแผล: [{ no, view, x, y, path?, open?, body? }]
+ *   view = มุมมองรูปร่างกาย (front/back/left/right) · x,y = พิกัดหมุดในระบบพิกัดของแบบจำลอง (กว้าง 200 สูง 480)
+ *   path = เส้นรอบแผล [x1,y1,x2,y2,...] ในระบบพิกัดเดียวกัน · open = เส้นเปิด (เช่น แผลผ่าตัด)
+ *   body = แบบจำลอง male/female/child (ไม่มี = ชาย)
  * เก็บเป็นตัวเลขล้วน ไม่เก็บรูปภาพ · ค่านอกกรอบ/ชนิดผิดถือว่าไม่ถูกต้อง ไม่เดาแก้ให้
  */
 const MAP_VIEWS = ['front', 'back', 'left', 'right'];
+/** แบบจำลองที่ใช้วาด (ชาย/หญิง/เด็ก) — พิกัดเป็นของแบบจำลอง จึงต้องเก็บไว้แสดงรูปให้ตรง */
+const MAP_BODIES = ['male', 'female', 'child'];
 const MAP_W = 200, MAP_H = 480;
 export const cleanWoundMap = (key: string, v: unknown): unknown => {
     if (!Array.isArray(v)) return new Error(`${key} ต้องเป็นรายการ`);
@@ -140,13 +143,19 @@ export const cleanWoundMap = (key: string, v: unknown): unknown => {
     const out: Row[] = [];
     for (const m of v) {
         if (!m || typeof m !== 'object' || Array.isArray(m)) return new Error(`${key} รูปแบบไม่ถูกต้อง`);
-        const { no, view, x, y, path } = m as Row;
+        const { no, view, x, y, path, open, body } = m as Row;
         if (!Number.isInteger(no) || (no as number) < 1 || (no as number) > 99) return new Error(`${key}: เลขแผลไม่ถูกต้อง`);
         if (typeof view !== 'string' || !MAP_VIEWS.includes(view)) return new Error(`${key}: มุมมองไม่ถูกต้อง`);
         if (!inX(x) || !inY(y)) return new Error(`${key}: ตำแหน่งหมุดอยู่นอกรูป`);
+        if (open !== undefined && open !== null && typeof open !== 'boolean') return new Error(`${key}: ชนิดเส้นไม่ถูกต้อง`);
+        if (body !== undefined && body !== null && (typeof body !== 'string' || !MAP_BODIES.includes(body))) return new Error(`${key}: แบบจำลองไม่ถูกต้อง`);
         const mark: Row = { no, view, x: r1(x as number), y: r1(y as number) };
+        if (body) mark.body = body;
         if (path !== undefined && path !== null) {
-            if (!Array.isArray(path) || path.length % 2 !== 0 || path.length < 6 || path.length > 600) return new Error(`${key}: เส้นรอบแผลไม่ถูกต้อง`);
+            /* วงรอบแผลต้องมีอย่างน้อย 3 จุด · เส้นเปิด (แผลผ่าตัด) 2 จุด */
+            const minLen = open === true ? 4 : 6;
+            if (!Array.isArray(path) || path.length % 2 !== 0 || path.length < minLen || path.length > 600) return new Error(`${key}: เส้นรอบแผลไม่ถูกต้อง`);
+            if (open === true) mark.open = true;
             for (let i = 0; i < path.length; i += 2) {
                 if (!inX(path[i]) || !inY(path[i + 1])) return new Error(`${key}: เส้นรอบแผลอยู่นอกรูป`);
             }

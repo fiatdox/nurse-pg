@@ -1,5 +1,6 @@
 import { Elysia, t } from 'elysia';
 import { jwtVerify } from 'jose';
+import { STAFF_TOKEN } from './middlewares/authMiddleware';
 
 /**
  * แจ้งเตือนแบบทันทีระหว่างหอผู้ป่วยกับห้องยา
@@ -71,8 +72,12 @@ export const verifyStaffToken = async (token: string): Promise<string | null> =>
 const verify = async (token: string): Promise<string | null> => {
     try {
         const { payload } = await jwtVerify(token, new TextEncoder().encode(process.env.JWT_SECRET!));
-        /* token ของบริษัทผู้รับจ้างเซ็นด้วยกุญแจเดียวกัน ต้องคัดออกเหมือน authMiddleware */
-        if ((payload as { typ?: string }).typ === 'vendor') return null;
+        /*
+          รับเฉพาะ typ = staff (allow-list) เหมือน authMiddleware
+          token ที่เซ็นด้วยกุญแจเดียวกันมีหลายชนิด: บริษัทผู้รับจ้าง (vendor) และขั้นกลางของการเข้าระบบที่ยังไม่ผ่าน OTP (staff_otp_pending)
+          ถ้าใช้แบบ "ปฏิเสธ vendor" token ที่ยังไม่ผ่าน OTP จะเข้าช่องสัญญาณได้ = ข้าม MFA
+        */
+        if ((payload as { typ?: string }).typ !== STAFF_TOKEN) return null;
         const username = String((payload as { username?: string }).username ?? '');
         return username || null;
     } catch {

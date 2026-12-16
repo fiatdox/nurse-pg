@@ -7,6 +7,16 @@ import {
 import { getBoard, listDisplays, createDisplay, revokeDisplay } from '../controllers/orDisplayController';
 
 /**
+ * กระดานจอทีวีหน้าห้องผ่าตัด — แยกออกจาก authMiddleware เพราะจอไม่มี token เจ้าหน้าที่
+ * (middleware ตีกลับ 401 ก่อนถึง handler) · getBoard ตรวจรหัสจอ หรือ token เจ้าหน้าที่ (typ = staff) เอง
+ */
+export const orBoardRoutes = new Elysia({ prefix: '/api/v1/or' })
+    .get('/board', getBoard, {
+        headers: t.Object({ 'x-display-key': t.Optional(t.String({ maxLength: 200 })), authorization: t.Optional(t.String()) }),
+        detail: { tags: ['OR Booking'], summary: 'กระดานจอหน้าห้องผ่าตัดวันนี้ (X-Display-Key หรือเจ้าหน้าที่) · ไม่มี HN ชื่อผู้ป่วยเป็นชื่อย่อ' },
+    });
+
+/**
  * ระบบจองห้องผ่าตัด — สิทธิ์ตรวจซ้ำใน controller ทุกเส้นทาง
  * ตั้งค่า (rooms/equipment/case-types/staff/teams/blocks) แยก path ตามชนิด แต่ใช้ handler เดียวกัน
  */
@@ -53,7 +63,6 @@ export const orBookingRoutes = new Elysia({ prefix: '/api/v1/or' })
         body: t.Object({ date: t.String(), on: t.Boolean() }),
         detail: { summary: 'ปล่อยบล็อกห้องของวันที่ระบุให้ทุกคนจองก่อนกำหนด' },
     })
-    .get('/board', getBoard, { detail: { summary: 'กระดานจอหน้าห้องผ่าตัดวันนี้ (X-Display-Key หรือเจ้าหน้าที่) · ไม่มี HN ชื่อผู้ป่วยเป็นชื่อย่อ' } })
     .get('/displays', listDisplays, { detail: { summary: 'รายการจอทีวี (ผู้ดูแลห้องผ่าตัด)' } })
     .post('/displays', createDisplay, {
         body: t.Object({ name: t.String(), show_patient: t.Optional(t.Union([t.Literal('masked'), t.Literal('none')])) }),

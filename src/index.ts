@@ -27,7 +27,7 @@ import { rxRealtimeRoutes, setRealtimeServer } from "./realtime";
 import { orRealtimeRoutes } from "./orRealtime";
 import { startRxRetention } from "./controllers/rxRetentionController";
 import { vendorAdminRoutes } from "./routes/vendorAdminRoutes";
-import { orBookingRoutes } from "./routes/orBookingRoutes";
+import { orBoardRoutes, orBookingRoutes } from "./routes/orBookingRoutes";
 
 const app = new Elysia()
   .use(corsMiddleware)
@@ -81,6 +81,7 @@ const app = new Elysia()
   .use(bloodSnackRoutes)
   .use(nsteRoutes)
   .use(specialTaskRoutes)
+  .use(orBoardRoutes)
   .use(orBookingRoutes)
   .use(nurseRoutes)
   .use(patientRoutes)

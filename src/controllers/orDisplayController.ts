@@ -13,6 +13,7 @@ import { access } from './orBookingController';
 import { todayTH } from '../utils/orBooking';
 import { sanitizeHTML } from '../utils/sanitize';
 import { closeDisplaySockets } from '../orRealtime';
+import { verifyStaffToken } from '../realtime';
 
 type Row = Record<string, unknown>;
 type Ctx = Context & { user: unknown };
@@ -89,7 +90,7 @@ const board = async (showPatient: 'masked' | 'none') => {
  * GET /api/v1/or/board — จอ (X-Display-Key) หรือเจ้าหน้าที่ที่เข้าระบบจองได้ (ดูตัวอย่างจอ)
  * เจ้าหน้าที่ก็เห็นแบบชื่อย่อเหมือนจอจริง เพื่อให้ตัวอย่างตรงกับสิ่งที่หน้าห้องเห็น
  */
-export const getBoard = async ({ headers, set, user }: Ctx) => {
+export const getBoard = async ({ headers, set }: Context) => {
     try {
         const key = String(headers['x-display-key'] ?? '');
         let show: 'masked' | 'none' = 'masked', name = 'ตัวอย่างจอ (เจ้าหน้าที่)';
@@ -98,8 +99,12 @@ export const getBoard = async ({ headers, set, user }: Ctx) => {
             if (!d) return fail(set, 401, 'รหัสจอไม่ถูกต้องหรือถูกยกเลิกแล้ว');
             show = d.show_patient; name = d.name;
         } else {
-            const a = await access(user);
-            if (!a?.canBook) return fail(set, 401, 'ต้องใช้รหัสจอ หรือเข้าระบบด้วยบัญชีที่ใช้ระบบจองห้องผ่าตัดได้');
+            /* เส้นทางนี้ไม่ผ่าน authMiddleware (จอไม่มี token) จึงตรวจ token เจ้าหน้าที่เอง — รับเฉพาะ typ = staff */
+            const auth = String(headers['authorization'] ?? '');
+            const username = auth.startsWith('Bearer ') ? await verifyStaffToken(auth.slice(7)) : null;
+            if (!username) return fail(set, 401, 'ต้องใช้รหัสจอ หรือเข้าระบบด้วยบัญชีที่ใช้ระบบจองห้องผ่าตัดได้');
+            const a = await access({ username });
+            if (!a?.canBook) return fail(set, 403, 'บัญชีนี้ไม่มีสิทธิ์ใช้ระบบจองห้องผ่าตัด');
         }
         return { success: true, display: name, data: await board(show) };
     } catch (e) { return serverError(set, 'board', e); }
