@@ -281,12 +281,12 @@ const loadCensus = (codes: string[], from: string, to: string) => nurse`
         ,COUNT(*)::int                 AS census
     FROM generate_series(${from}::date, ${to}::date, INTERVAL '1 day') AS ds(d)
     JOIN admission_list al
-      ON al.reg_datetime::date <= ds.d
-     AND (al.discharge_datetime IS NULL OR al.discharge_datetime::date > ds.d)
+      ON al.reg_datetime < ds.d + INTERVAL '1 day'
+     AND (al.discharge_datetime IS NULL OR al.discharge_datetime >= ds.d + INTERVAL '1 day')
     JOIN ward w ON w.his_code = al.ward
     WHERE al.ward IN ${nurse(codes)}
-      AND al.reg_datetime::date <= ${to}::date
-      AND (al.discharge_datetime IS NULL OR al.discharge_datetime::date > ${from}::date)
+      AND al.reg_datetime < ${to}::date + 1
+      AND (al.discharge_datetime IS NULL OR al.discharge_datetime >= ${from}::date + 1)
     GROUP BY 1, 2
 `;
 
@@ -297,13 +297,13 @@ const loadMovement = (codes: string[], from: string, to: string) => nurse`
           ,COUNT(*)::int AS n
     FROM admission_list al
     WHERE al.ward IN ${nurse(codes)}
-      AND al.reg_datetime::date BETWEEN ${from}::date AND ${to}::date
+      AND al.reg_datetime >= ${from}::date AND al.reg_datetime < ${to}::date + 1
     GROUP BY 1, 2
     UNION ALL
     SELECT TO_CHAR(al.discharge_datetime::date, 'YYYY-MM-DD'), 'discharge', COUNT(*)::int
     FROM admission_list al
     WHERE al.ward IN ${nurse(codes)}
-      AND al.discharge_datetime::date BETWEEN ${from}::date AND ${to}::date
+      AND al.discharge_datetime >= ${from}::date AND al.discharge_datetime < ${to}::date + 1
     GROUP BY 1
 `;
 

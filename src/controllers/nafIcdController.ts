@@ -94,12 +94,21 @@ export const getNafIcdTracking = async ({ body, set }: Context) => {
     try {
         /* จำหน่ายในช่วง: คนที่ประเมินก่อนหน้าได้ถึง 180 วัน แล้วค่อยกรองด้วยวันจำหน่ายใน HIS */
         const lookFrom = basis === 'dch' ? nurse`${from}::date - 180` : nurse`${from}::date`;
+        /*
+          ครั้งแรกอยู่ในช่วง ⇒ AN นั้นมีการประเมินในช่วงแน่นอน จึงคัด AN จากช่วงก่อน (ใช้ index ตามเวลา)
+          แล้วค่อยหาครั้งแรกจากทุกครั้งของ AN เหล่านั้น — ไม่ต้องอ่านทั้งตารางเมื่อข้อมูลสะสมหลายปี
+          (is_deleted เป็น NOT NULL จึงเขียน NOT is_deleted ให้ตรงกับเงื่อนไขของ partial index)
+        */
         const rows = await nurse`
-            WITH n AS (
+            WITH cand AS (
+                SELECT DISTINCT an FROM nutrition_naf_assessments
+                WHERE NOT is_deleted AND assess_datetime >= ${lookFrom} AND assess_datetime < ${to}::date + 1
+            ),
+            n AS (
                 SELECT an, hn, ward_code, ward_name, round, assess_datetime, total_score, naf_level,
                        min(assess_datetime) OVER (PARTITION BY an) AS first_at
                 FROM nutrition_naf_assessments
-                WHERE is_deleted IS NOT TRUE
+                WHERE NOT is_deleted AND an IN (SELECT an FROM cand)
             )
             SELECT n.*, p.patient_name
             FROM n

@@ -6,6 +6,7 @@ import { candidatesOn, visitForCase, namesOf, caseSnapshot, minutesDiff, analyti
 import {
     STEP_CODES, STEP_STATUS, STEP_WRITER, DELAY_CODES, isStepCode, cleanStepData, type StepCode, type StepStatus,
 } from '../utils/nsteSteps';
+import { cleanConsult, consultSummary } from '../utils/nsteConsult';
 
 /**
  * NSTE-CARE — ติดตามผู้ป่วยเจ็บหน้าอก / NSTE-ACS ตาม Flow F1–F12 (หมวดงานเฉพาะกิจ)
@@ -338,6 +339,7 @@ export const getNsteCase = async ({ params, set, user }: Ctx) => {
                 data: sanitizeData(r.data), version: Number(r.version), updated_by_name: clean(r.updated_by_name), updated_at: r.updated_at,
             };
         }
+        const consult = await loadConsult(id);
         let snap: CaseSnapshot | null = null;
         let hisError: string | null = null;
         try {
@@ -352,9 +354,10 @@ export const getNsteCase = async ({ params, set, user }: Ctx) => {
                 case: { ...c, case_id: Number(c.case_id), opened_by_name: clean(c.opened_by_name), ack_by_name: clean(c.ack_by_name),
                         closed_by_name: clean(c.closed_by_name), close_note: clean(c.close_note) },
                 steps, his: snap, his_error: hisError,
+                consult: consult === 'missing' ? null : consult, consult_ready: consult !== 'missing',
                 kpis: caseKpis(c as { arrive_at: string | null; opened_at: string | null; ack_at: string | null }, steps, snap),
                 can: {
-                    nurse: a.canNurse, cm: a.canCm,
+                    nurse: a.canNurse, cm: a.canCm, consult: a.canCm,
                     steps: Object.fromEntries(STEP_CODES.map(code => [code, canWriteStep(a, code)])),
                 },
             },
@@ -439,6 +442,75 @@ export const saveNsteStep = async ({ params, body, set, user }: Ctx) => {
     }
 };
 
+/* ---------- แบบบันทึกการให้คำปรึกษา-ผลการทำหัตถการ (1 เคส = 1 ฉบับ) ---------- */
+
+const CONSULT_NOT_READY = 'ยังไม่ได้ติดตั้งตารางแบบบันทึกการให้คำปรึกษา (ต้องรัน sql/2026-12-17_nste_consult.sql)';
+
+/** ฉบับของเคส · null = ยังไม่เคยบันทึก · 'missing' = ยังไม่ได้รัน SQL (หน้าเคสอื่น ๆ ยังใช้ได้ตามปกติ) */
+const loadConsult = async (id: number) => {
+    try {
+        const [r] = await nurse`
+            SELECT data, version, created_by_name, TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI') AS created_at,
+                   updated_by_name, TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI') AS updated_at
+            FROM nste_consult_forms WHERE case_id = ${id}`;
+        if (!r) return null;
+        return {
+            data: sanitizeData(r.data), version: Number(r.version),
+            created_by_name: clean(r.created_by_name), created_at: r.created_at,
+            updated_by_name: clean(r.updated_by_name), updated_at: r.updated_at,
+        };
+    } catch (e) {
+        if (missingSchema(e)) return 'missing' as const;
+        throw e;
+    }
+};
+
+/** บันทึกแบบให้คำปรึกษา — Case Manager/แอดมิน · version 0 = ฉบับแรก · กันเขียนทับด้วย version */
+export const saveNsteConsult = async ({ params, body, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a) return fail(set, 401, 'ไม่พบข้อมูลผู้ใช้');
+    if (!a.canCm) return fail(set, 403, 'แบบบันทึกนี้บันทึกได้เฉพาะ Case Manager');
+    const id = caseIdOf(params);
+    if (!id) return fail(set, 400, 'ไม่พบเคส');
+    const b = (body ?? {}) as Record<string, unknown>;
+    const data = cleanConsult(b.data);
+    if (data instanceof Error) return fail(set, 400, data.message);
+    const version = Number(b.version ?? 0);
+    if (!Number.isInteger(version) || version < 0) return fail(set, 400, 'version ไม่ถูกต้อง');
+
+    try {
+        const result = await nurse.begin(async tx => {
+            const [c] = await tx`SELECT status FROM nste_cases WHERE case_id = ${id} FOR UPDATE`;
+            if (!c) return { err: 404, msg: 'ไม่พบเคส' } as const;
+            if (c.status !== 'open' && !a.isAdmin) return { err: 409, msg: 'เคสปิดแล้ว ต้องเปิดเคสอีกครั้งก่อนแก้ไข' } as const;
+            const [cur] = await tx`SELECT * FROM nste_consult_forms WHERE case_id = ${id} FOR UPDATE`;
+            const conflict = (who: unknown) => ({ err: 409, msg: `มีผู้แก้ไขแบบบันทึกนี้ก่อนหน้า (${who ?? ''}) กรุณาโหลดใหม่` } as const);
+            if (!cur) {
+                if (version !== 0) return conflict('');
+                const [u] = await tx`
+                    INSERT INTO nste_consult_forms (case_id, data, created_by, created_by_name, updated_by, updated_by_name)
+                    VALUES (${id}, ${tx.json(data as never)}, ${a.info.username}, ${a.info.fullname}, ${a.info.username}, ${a.info.fullname})
+                    RETURNING version`;
+                return { version: Number(u.version) } as const;
+            }
+            if (Number(cur.version) !== version) return conflict(cur.updated_by_name);
+            await tx`INSERT INTO nste_step_logs (case_id, step_code, action, snapshot, changed_by, changed_by_name)
+                     VALUES (${id}, 'CONS', 'update', ${tx.json({ data: cur.data, version: cur.version } as never)}, ${a.info.username}, ${a.info.fullname})`;
+            const [u] = await tx`
+                UPDATE nste_consult_forms SET data = ${tx.json(data as never)}, version = version + 1,
+                       updated_by = ${a.info.username}, updated_by_name = ${a.info.fullname}, updated_at = now()
+                WHERE case_id = ${id} RETURNING version`;
+            return { version: Number(u.version) } as const;
+        });
+        const r = result as { err?: number; msg?: string; version?: number };
+        if (r.err) return fail(set, r.err, r.msg ?? 'บันทึกไม่สำเร็จ');
+        return { success: true, message: 'บันทึกแบบให้คำปรึกษาแล้ว', data: { version: r.version } };
+    } catch (e) {
+        if (missingSchema(e)) { set.status = 503; return { success: false, ready: false, message: CONSULT_NOT_READY }; }
+        return serverError(set, 'save consult', e);
+    }
+};
+
 /* ---------- Dashboard วิเคราะห์เวลาในกระบวนการ ---------- */
 
 /**
@@ -474,6 +546,18 @@ export const nsteAnalytics = async ({ query, set, user }: Ctx) => {
                 delay_code: r.delay_code, data: (r.data ?? {}) as Record<string, unknown>,
             };
         }
+        /* แบบบันทึกให้คำปรึกษา (ยังไม่รัน SQL = ไม่มี ไม่ทำให้ Dashboard ใช้ไม่ได้) */
+        const consultOf = new Map<number, ReturnType<typeof consultSummary>>();
+        let consultReady = true;
+        if (ids.length) {
+            try {
+                for (const r of await nurse`SELECT case_id, data FROM nste_consult_forms WHERE case_id IN ${nurse(ids)}`)
+                    consultOf.set(Number(r.case_id), consultSummary(r.data as Record<string, unknown>));
+            } catch (e) {
+                if (!missingSchema(e)) throw e;
+                consultReady = false;
+            }
+        }
         const hisBy = await analyticsHis(cases.map(c => ({
             case_id: Number(c.case_id), hn: String(c.hn), vn: String(c.vn), an: c.an ? String(c.an) : null, visit_date: String(c.visit_date),
         })));
@@ -501,7 +585,10 @@ export const nsteAnalytics = async ({ query, set, user }: Ctx) => {
             }
             return {
                 case_id: id, hn: c.hn, visit_date: c.visit_date, arrive_at: arrive, entry_point: c.entry_point, status: c.status,
-                risk_level: str(d('F5').risk_level), cag_target: cagTarget,
+                risk_level: str(d('F5').risk_level), cag_target: cagTarget, dx_at: dxAt,
+                opened_at: c.opened_at ?? null, ack_at: c.ack_at ?? null, closed_at: c.closed_at ?? null,
+                trop_count: h?.trop_count ?? 0, trop_done: !!t0,
+                consult: consultOf.get(id) ?? null,
                 final_dx: str(d('F12').final_dx), disposition: str(d('F10').disposition),
                 /** ช่วงเวลาเป็นนาที */
                 iv: {
@@ -532,8 +619,110 @@ export const nsteAnalytics = async ({ query, set, user }: Ctx) => {
                 },
             };
         });
-        return { success: true, data: { from, to, delay_codes: DELAY_CODES, rows } };
+        return { success: true, data: { from, to, delay_codes: DELAY_CODES, consult_ready: consultReady, rows } };
     } catch (e) {
         return serverError(set, 'analytics', e);
+    }
+};
+
+/**
+ * เทียบหลายปีงบประมาณ (ต.ค.–ก.ย.) — สรุปรายเดือนจากฐาน nurse อย่างเดียว ไม่เรียก HIS (เร็วแม้เลือกหลายปี)
+ * ตัวชี้วัดที่ต้องใช้ HIS (Troponin, ยา) ดูได้ใน Dashboard ช่วงวันที่ปกติ
+ * ใช้ index: nste_cases (visit_date) · nste_steps (case_id, step_code) · nste_consult_forms (case_id)
+ */
+export const nsteAnalyticsYears = async ({ query, set, user }: Ctx) => {
+    const a = await access(user);
+    if (!a?.canView) return fail(set, 403, 'ไม่มีสิทธิ์ดูข้อมูล NSTE-CARE');
+    const years = Math.min(10, Math.max(2, Math.trunc(Number(query?.years ?? 5)) || 5));
+    const now = new Date();
+    /** ปีงบ (ค.ศ. ปลายปี) ปัจจุบัน: ต.ค. ขึ้นปีงบใหม่ */
+    const fyNow = now.getMonth() >= 9 ? now.getFullYear() + 1 : now.getFullYear();
+    const from = `${fyNow - years}-10-01`;
+    const to = `${fyNow}-09-30`;
+
+    const run = (withConsult: boolean) => nurse`
+        WITH c AS (
+            SELECT c.case_id, c.visit_date, c.entry_point,
+                   (EXTRACT(YEAR FROM c.visit_date + INTERVAL '3 month'))::int + 543 AS fy,
+                   TO_CHAR(c.visit_date, 'YYYY-MM') AS ym,
+                   c.arrive_at, c.opened_at::timestamp AS opened_at, c.ack_at::timestamp AS ack_at,
+                   NULLIF(f2.data->>'ecg_at', '')::timestamp AS ecg_at,
+                   f5.data->>'risk_level' AS risk, f5.data->>'cag_target' AS cag_target,
+                   NULLIF(f5.data->>'dx_at', '')::timestamp AS dx_at,
+                   NULLIF(f6.data->>'sent_at', '')::timestamp AS sent_at, NULLIF(f6.data->>'replied_at', '')::timestamp AS replied_at,
+                   NULLIF(f9.data->>'done_at', '')::timestamp AS cag_at,
+                   f12.data->>'attended' AS attended, f12.data->>'final_dx' AS final_dx,
+                   ${withConsult ? nurse`cf.data` : nurse`NULL::jsonb`} AS cons
+            FROM nste_cases c
+            LEFT JOIN nste_steps f2 ON f2.case_id = c.case_id AND f2.step_code = 'F2'
+            LEFT JOIN nste_steps f5 ON f5.case_id = c.case_id AND f5.step_code = 'F5'
+            LEFT JOIN nste_steps f6 ON f6.case_id = c.case_id AND f6.step_code = 'F6'
+            LEFT JOIN nste_steps f9 ON f9.case_id = c.case_id AND f9.step_code = 'F9'
+            LEFT JOIN nste_steps f12 ON f12.case_id = c.case_id AND f12.step_code = 'F12'
+            ${withConsult ? nurse`LEFT JOIN nste_consult_forms cf ON cf.case_id = c.case_id` : nurse``}
+            WHERE c.status <> 'cancelled' AND c.visit_date BETWEEN ${from}::date AND ${to}::date
+        ),
+        m AS (
+            SELECT c.*,
+                   NULLIF(GREATEST(EXTRACT(EPOCH FROM (ecg_at - arrive_at)) / 60, -1), -1) AS ecg_min,
+                   NULLIF(GREATEST(EXTRACT(EPOCH FROM (ack_at - opened_at)) / 60, -1), -1) AS ack_min,
+                   NULLIF(GREATEST(EXTRACT(EPOCH FROM (dx_at - arrive_at)) / 60, -1), -1) AS dx_min,
+                   NULLIF(GREATEST(EXTRACT(EPOCH FROM (replied_at - sent_at)) / 60, -1), -1) AS reply_min,
+                   NULLIF(GREATEST(EXTRACT(EPOCH FROM (cag_at - dx_at)) / 60, -1), -1) AS cag_min,
+                   CASE cag_target WHEN 'immediate_2h' THEN 120 WHEN 'early_24h' THEN 1440 WHEN 'within_72h' THEN 4320 END AS cag_goal,
+                   risk IN ('high', 'very_high') AS high,
+                   EXISTS (SELECT 1 FROM jsonb_object_keys(COALESCE(cons, '{}'::jsonb)) k
+                           WHERE left(k, 4) = 'pci_' OR left(k, 5) = 'poba_') AS revasc
+            FROM c
+        )
+        SELECT fy, ym,
+               COUNT(*)::int AS cases,
+               COUNT(*) FILTER (WHERE entry_point = 'ER')::int AS er,
+               COUNT(*) FILTER (WHERE high)::int AS high,
+               COUNT(*) FILTER (WHERE risk IS NULL)::int AS no_risk,
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY ecg_min)::float8 AS ecg_med,
+               COUNT(ecg_min)::int AS ecg_n, COUNT(*) FILTER (WHERE ecg_min <= 10)::int AS ecg_ok,
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY ack_min)::float8 AS ack_med,
+               COUNT(ack_min)::int AS ack_n, COUNT(*) FILTER (WHERE ack_min <= 30)::int AS ack_ok,
+               COUNT(dx_min)::int AS dx_n, COUNT(*) FILTER (WHERE dx_min <= 360)::int AS dx_ok,
+               COUNT(reply_min)::int AS reply_n, COUNT(*) FILTER (WHERE reply_min <= 60)::int AS reply_ok,
+               COUNT(*) FILTER (WHERE cag_min IS NOT NULL AND cag_goal IS NOT NULL)::int AS cag_n,
+               COUNT(*) FILTER (WHERE cag_min <= cag_goal)::int AS cag_ok,
+               COUNT(*) FILTER (WHERE high AND cag_at IS NOT NULL)::int AS high_cag,
+               COUNT(*) FILTER (WHERE cons IS NOT NULL)::int AS consult,
+               COUNT(*) FILTER (WHERE high AND cons IS NOT NULL)::int AS high_consult,
+               COUNT(*) FILTER (WHERE cons->>'decision' = 'consent')::int AS consent,
+               COUNT(*) FILTER (WHERE cons->>'decision' = 'refuse')::int AS refuse,
+               COUNT(*) FILTER (WHERE cons->>'decision' = 'pending')::int AS pending,
+               COUNT(*) FILTER (WHERE revasc)::int AS revasc,
+               COUNT(*) FILTER (WHERE (cons->>'plan_cabg')::boolean IS TRUE)::int AS cabg,
+               COUNT(*) FILTER (WHERE attended IN ('yes', 'no'))::int AS fu_n,
+               COUNT(*) FILTER (WHERE attended = 'yes')::int AS fu_ok
+        FROM m
+        GROUP BY GROUPING SETS ((fy, ym), (fy))
+        ORDER BY fy, ym NULLS FIRST`;
+
+    try {
+        let consultReady = true;
+        let rows;
+        try { rows = await run(true); } catch (e) {
+            if (!missingSchema(e)) throw e;
+            consultReady = false;
+            rows = await run(false);
+        }
+        const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+        const fys = new Map<number, { fy: number; total: Record<string, number | null>; months: Record<string, number | null | string>[] }>();
+        for (let fy = fyNow - years + 1; fy <= fyNow; fy++) fys.set(fy + 543, { fy: fy + 543, total: { cases: 0 }, months: [] });
+        for (const r of rows) {
+            const { fy, ym, ...rest } = r as Record<string, unknown>;
+            const y = fys.get(Number(fy));
+            if (!y) continue;
+            const vals = Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, num(v)]));
+            if (ym === null) y.total = vals; else y.months.push({ ym: String(ym), ...vals });
+        }
+        return { success: true, data: { years: [...fys.values()], consult_ready: consultReady, from, to } };
+    } catch (e) {
+        if (missingSchema(e)) { set.status = 503; return { success: false, message: 'ยังไม่ได้ติดตั้งตาราง NSTE-CARE' }; }
+        return serverError(set, 'analytics years', e);
     }
 };

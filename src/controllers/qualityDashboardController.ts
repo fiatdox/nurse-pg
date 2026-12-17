@@ -211,7 +211,8 @@ export const getQualityDashboard = async (
                    COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM nursing_rrt_calls c WHERE c.vital_id = r.id AND c.is_deleted IS NOT TRUE))::int AS responded
             FROM nursing_vital_records r WHERE r.news2_score >= ${NEWS2_TRIGGER} AND ${scope('r')}`;
 
-        const rrtScope = nurse`c.is_deleted IS NOT TRUE
+        /* is_deleted ของ RRT เป็น NOT NULL — เขียน NOT c.is_deleted ให้ตรงกับ partial index (trigger_at) */
+        const rrtScope = nurse`NOT c.is_deleted
             AND c.trigger_at BETWEEN ${from}::text::timestamp AND ${to}::text::timestamp AND ${wardIs('c.ward_code')}`;
         const [rrt] = await nurse`
             SELECT COUNT(*)::int AS n,

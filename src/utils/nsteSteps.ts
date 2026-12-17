@@ -31,13 +31,14 @@ export const STEP_WRITER: Record<StepCode, 'nurse' | 'cm'> = {
     F4: 'cm', F5: 'cm', F6: 'cm', F7: 'cm', F8: 'cm', F9: 'cm', F10: 'cm', F11: 'cm', F12: 'cm',
 };
 
-type Field =
+export type Field =
     | { t: 'enum'; values: string[] }
     | { t: 'multi'; values: string[] }
     | { t: 'int'; min: number; max: number }
     | { t: 'num'; min: number; max: number }
     | { t: 'datetime' }
     | { t: 'date' }
+    | { t: 'time' }
     | { t: 'text'; max: number }
     | { t: 'bool' };
 
@@ -125,12 +126,15 @@ export const STEP_FIELDS: Record<StepCode, Record<string, Field>> = {
 
 const DT = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
 const D = /^\d{4}-\d{2}-\d{2}$/;
+const TM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** ตรวจข้อมูลของแบบบันทึก คืน object ที่สะอาด หรือ Error ข้อความภาษาไทย */
-export const cleanStepData = (code: StepCode, raw: unknown): Record<string, unknown> | Error => {
+export const cleanStepData = (code: StepCode, raw: unknown): Record<string, unknown> | Error => cleanFields(STEP_FIELDS[code], raw);
+
+/** ตรวจข้อมูลตามนิยามช่อง (ใช้ร่วมกับแบบบันทึกอื่นของ NSTE-CARE) — ช่องที่ไม่รู้จักถูกทิ้ง */
+export const cleanFields = (spec: Record<string, Field>, raw: unknown): Record<string, unknown> | Error => {
     if (raw == null) return {};
     if (typeof raw !== 'object' || Array.isArray(raw)) return new Error('รูปแบบข้อมูลไม่ถูกต้อง');
-    const spec = STEP_FIELDS[code];
     const out: Record<string, unknown> = {};
     for (const [k, f] of Object.entries(spec)) {
         const v = (raw as Record<string, unknown>)[k];
@@ -155,6 +159,9 @@ export const cleanStepData = (code: StepCode, raw: unknown): Record<string, unkn
                 out[k] = v.replace('T', ' ').slice(0, 16); break;
             case 'date':
                 if (typeof v !== 'string' || !D.test(v) || Number.isNaN(Date.parse(v))) return new Error(`${k}: รูปแบบวันที่ไม่ถูกต้อง`);
+                out[k] = v; break;
+            case 'time':
+                if (typeof v !== 'string' || !TM.test(v)) return new Error(`${k}: รูปแบบเวลาไม่ถูกต้อง (HH:mm)`);
                 out[k] = v; break;
             case 'text': {
                 const s = String(v).trim().slice(0, f.max);

@@ -1,7 +1,7 @@
 import { Elysia, t } from 'elysia';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import {
-    getNsteAccess, nsteAnalytics, listNsteCandidates, previewNsteCandidate, listNsteCases, openNsteCase, ackNsteCase, setNsteCaseStatus, getNsteCase, saveNsteStep,
+    getNsteAccess, nsteAnalytics, nsteAnalyticsYears, listNsteCandidates, previewNsteCandidate, listNsteCases, openNsteCase, ackNsteCase, setNsteCaseStatus, getNsteCase, saveNsteStep, saveNsteConsult,
 } from '../controllers/nsteController';
 import { listTaskMembers, searchStaffForTask, addTaskMember, removeTaskMember } from '../controllers/specialTaskController';
 
@@ -28,6 +28,10 @@ export const nsteRoutes = new Elysia({ prefix: '/api/v1/nste' })
         query: t.Object({ from: t.String(), to: t.String() }),
         detail: { summary: 'Dashboard: ช่วงเวลาของทุกช่วงในเส้นทางผู้ป่วย เวลาในแต่ละขั้น F รหัสล่าช้า และการดูแลตามแนวทาง (หนึ่งแถวต่อเคส ไม่เกิน 366 วัน)' },
     })
+    .get('/analytics/years', nsteAnalyticsYears, {
+        query: t.Object({ years: t.Optional(t.String({ pattern: '^[0-9]{1,2}$' })) }),
+        detail: { summary: 'Dashboard เทียบหลายปีงบประมาณ: สรุปรายเดือน/รายปี (2–10 ปี · ข้อมูลในระบบ NSTE-CARE อย่างเดียว ไม่เรียก HIS)' },
+    })
     .post('/cases', openNsteCase, {
         body: t.Object({ vn: t.String({ maxLength: 20 }) }),
         detail: { summary: 'เปิดเคสจาก VN (1 VN = 1 เคส) · F1 เสร็จทันที เวลาเปิด = เวลาแจ้งเตือน' },
@@ -53,6 +57,13 @@ export const nsteRoutes = new Elysia({ prefix: '/api/v1/nste' })
             version: t.Optional(t.Number()),
         }),
         detail: { summary: 'บันทึกขั้น F1–F12 (F1–F3 พยาบาล/CM · F4–F12 CM) · ตรวจตัวเลือกตามนิยาม · version กันเขียนทับ' },
+    })
+    .put('/cases/:id/consult', saveNsteConsult, {
+        body: t.Object({
+            data: t.Record(t.String(), t.Any()),
+            version: t.Number(),
+        }),
+        detail: { summary: 'แบบบันทึกการให้คำปรึกษา-ผลการทำหัตถการ (1 เคส 1 ฉบับ · CM) · version 0 = ฉบับแรก · version กันเขียนทับ' },
     });
 
 /** ผู้รับผิดชอบงานเฉพาะกิจ (เช่น Case Manager) — เฉพาะผู้ดูแลระบบ */
