@@ -1,5 +1,5 @@
 import { Context } from 'elysia';
-import { nurse } from '../db';
+import { nurse, core_kon } from '../db';
 import { resolveActor } from '../utils/nursingRecord';
 import { sanitizeHTML } from '../utils/sanitize';
 
@@ -53,10 +53,8 @@ const pickDurations = (r: Record<string, unknown>) => Object.fromEntries(STAGES.
     n: int(r[`${s}_n`]),
 }]));
 
-export const getRxDashboard = async ({ query, user, set }: Context & { user?: unknown }) => {
-    const actor = await resolveActor(user);
-    if (!actor) { set.status = 401; return { success: false, message: 'ไม่พบข้อมูลผู้ใช้' }; }
-
+/** ช่วงวันที่ ตัวกรอง และใบในช่วงนั้น — ใช้ชุดเดียวกันทั้งหน้าภาพรวมและรายงานตามช่วงเวลา ยอดสองหน้าจะได้ตรงกัน */
+const rxScope = (query: unknown) => {
     const q = query as { from?: string; to?: string; wards?: string; priorities?: string } | undefined;
 
     const today = new Date();
@@ -65,11 +63,8 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
     const from = q?.from && RE_DATE.test(q.from) ? q.from : iso(new Date(today.getTime() - 29 * 86_400_000));
 
     const span = (Date.parse(to) - Date.parse(from)) / 86_400_000;
-    if (!(span >= 0)) { set.status = 400; return { success: false, message: 'วันที่เริ่มต้องไม่เกินวันที่สิ้นสุด' }; }
-    if (span > MAX_SPAN_DAYS) {
-        set.status = 400;
-        return { success: false, message: `เลือกช่วงได้ไม่เกิน ${MAX_SPAN_DAYS} วัน` };
-    }
+    if (!(span >= 0)) return { error: 'วันที่เริ่มต้องไม่เกินวันที่สิ้นสุด' } as const;
+    if (span > MAX_SPAN_DAYS) return { error: `เลือกช่วงได้ไม่เกิน ${MAX_SPAN_DAYS} วัน` } as const;
 
     const wards = String(q?.wards ?? '').split(',').map(v => Number(v.trim()))
         .filter(v => Number.isInteger(v) && v > 0);
@@ -129,9 +124,22 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
           AND o.submitted_at <  ${to}::text::date + 1
           ${wardCond} ${prioCond}`;
 
-    const slaCols = nurse`
-         COUNT(*) FILTER (WHERE sla_ok)::int          AS sla_met
-        ,COUNT(*) FILTER (WHERE sla_ok IS NOT NULL)::int AS sla_n`;
+    return { from, to, span, wardCond, prioCond, base };
+};
+
+const slaCols = () => nurse`
+     COUNT(*) FILTER (WHERE sla_ok)::int             AS sla_met
+    ,COUNT(*) FILTER (WHERE sla_ok IS NOT NULL)::int AS sla_n`;
+
+const pct = (met: unknown, n: unknown) => (int(n) > 0 ? int(met) / int(n) : null);
+
+export const getRxDashboard = async ({ query, user, set }: Context & { user?: unknown }) => {
+    const actor = await resolveActor(user);
+    if (!actor) { set.status = 401; return { success: false, message: 'ไม่พบข้อมูลผู้ใช้' }; }
+
+    const scope = rxScope(query);
+    if ('error' in scope) { set.status = 400; return { success: false, message: scope.error }; }
+    const { from, to, span, wardCond, prioCond, base } = scope;
 
     try {
         const [
@@ -154,7 +162,7 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
                     ,COUNT(*) FILTER (WHERE status IN ('submitted','acknowledged','completed','prepared'))::int AS open
                     ,COUNT(*) FILTER (WHERE NOT his_verified)::int                AS unverified
                     ,COUNT(*) FILTER (WHERE tube_feed)::int                       AS tube_feed
-                    ,${slaCols}
+                    ,${slaCols()}
                     ,${durationCols('t_first')}, ${durationCols('t_key')}, ${durationCols('t_prep')}
                     ,${durationCols('t_lead')}, ${durationCols('t_pickup')}, ${durationCols('t_total')}
                 FROM b`,
@@ -164,7 +172,7 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
                 SELECT priority
                     ,COUNT(*)::int AS orders
                     ,COUNT(*) FILTER (WHERE rejected_at IS NOT NULL)::int AS rejected
-                    ,${slaCols}
+                    ,${slaCols()}
                     ,${durationCols('t_first')}, ${durationCols('t_key')}, ${durationCols('t_prep')}
                     ,${durationCols('t_lead')}, ${durationCols('t_pickup')}, ${durationCols('t_total')}
                 FROM b GROUP BY priority`,
@@ -201,7 +209,7 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
                 WITH b AS (${base})
                 SELECT EXTRACT(HOUR FROM submitted_at)::int AS hour
                     ,COUNT(*)::int AS orders
-                    ,${slaCols}
+                    ,${slaCols()}
                     ,percentile_cont(0.5) WITHIN GROUP (ORDER BY t_first) AS t_first_p50
                     ,percentile_cont(0.9) WITHIN GROUP (ORDER BY t_first) AS t_first_p90
                 FROM b GROUP BY 1 ORDER BY 1`,
@@ -218,7 +226,7 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
                     ,COUNT(*) FILTER (WHERE resend_of IS NOT NULL)::int       AS resends
                     ,COUNT(*) FILTER (WHERE NOT his_verified)::int            AS unverified
                     ,COUNT(*) FILTER (WHERE tube_feed)::int                   AS tube_feed
-                    ,${slaCols}
+                    ,${slaCols()}
                     ,${durationCols('t_first')}, ${durationCols('t_lead')}, ${durationCols('t_pickup')}
                     ,COUNT(*) FILTER (WHERE prepared_at IS NOT NULL AND pickup_from IS NOT NULL)::int AS slot_n
                     ,COUNT(*) FILTER (WHERE status = 'picked_up' AND closed_at >= pickup_to)::int     AS slot_late
@@ -390,8 +398,6 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
                 FROM e`,
         ]);
 
-        const pct = (met: unknown, n: unknown) => (int(n) > 0 ? int(met) / int(n) : null);
-
         return {
             success: true,
             data: {
@@ -521,6 +527,286 @@ export const getRxDashboard = async ({ query, user, set }: Context & { user?: un
         };
     } catch (error) {
         console.error('Rx dashboard error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};
+
+/* ───────────────────────── รายงานใบสั่งยาตามช่วงเวลา ───────────────────────── */
+
+/** เวรตามเวลาที่ใบเข้า ใช้ขอบเดียวกับทั้งระบบ: ดึก 00–08 · เช้า 08–16 · บ่าย 16–24 */
+const SHIFT_KEYS = ['night', 'day', 'evening'] as const;
+type ShiftKey = (typeof SHIFT_KEYS)[number];
+const shiftOf = (hour: number): ShiftKey => SHIFT_KEYS[Math.min(2, Math.floor(hour / 8))];
+
+/** ชนิดวัน: ทุกวัน / วันทำการ / วันหยุด (เสาร์ อาทิตย์ และวันหยุดที่ประกาศใน hr_holidays) */
+const DAY_KEYS = ['all', 'work', 'off'] as const;
+
+/** อ่านวันหยุดไม่ได้ (คนละฐาน) รายงานยังต้องออกได้ ใช้เฉพาะเสาร์–อาทิตย์ แล้วบอกหน้าจอว่าไม่ได้รวมวันหยุดประกาศ */
+const loadHolidays = async (from: string, to: string) => {
+    try {
+        const rows = await core_kon`
+            SELECT DISTINCT TO_CHAR(holiday_date, 'YYYY-MM-DD') AS d
+            FROM core_kon.hr_holidays
+            WHERE is_active AND holiday_date >= ${from}::text::date AND holiday_date <= ${to}::text::date`;
+        return { holidays: rows.map(r => String(r.d)), holidaysReady: true };
+    } catch (error) {
+        console.error('Rx report: holidays unavailable:', error);
+        return { holidays: [] as string[], holidaysReady: false };
+    }
+};
+
+/** CTE b (ใบในช่วง) และ x (ใบ + วันที่ ชั่วโมง เวร วันหยุด ตามเวลาที่หอส่ง) */
+const slotted = (base: Extract<ReturnType<typeof rxScope>, { base: unknown }>['base'], holidays: string[]) => nurse`
+        b AS (${base}),
+        x AS (
+            SELECT b.*
+                ,TO_CHAR(b.submitted_at, 'YYYY-MM-DD')              AS d
+                ,EXTRACT(HOUR FROM b.submitted_at)::int             AS hour
+                ,(EXTRACT(HOUR FROM b.submitted_at)::int / 8)       AS shift
+                ,(EXTRACT(ISODOW FROM b.submitted_at) >= 6
+                    OR TO_CHAR(b.submitted_at, 'YYYY-MM-DD') = ANY(${holidays}::text[])) AS off
+            FROM b
+        )`;
+
+/**
+ * ใบสั่งยาเข้าแต่ละช่วงเวลา เป็นใบแบบไหน (GET /rx/dashboard/arrivals)
+ *
+ * ตอบว่า ช่วงนี้ใบเข้าเท่าไหร่ ด่วนแค่ไหน ส่งมาแบบไหน (PDF/ภาพ · HN อ่านจากภาพ/พิมพ์เอง · NG-Tube · ฉบับแก้) มาจากหอไหน
+ * และห้องยารับทันไหม แยกวันทำการกับวันหยุด เพราะสองแบบนี้ใบเข้าคนละเวลากัน รวมกันแล้วอ่านผิด
+ *
+ * มัธยฐานและ P90 รวมกันทีหลังไม่ได้ จึงคิดที่นี่ทุกระดับ (รายเวร รายชั่วโมง ทั้งหมด × ชนิดวัน) ด้วย GROUPING SETS
+ * ส่งเฉพาะผลรวม ไม่มีรายใบหรือข้อมูลผู้ป่วย
+ */
+export const getRxArrivals = async ({ query, user, set }: Context & { user?: unknown }) => {
+    const actor = await resolveActor(user);
+    if (!actor) { set.status = 401; return { success: false, message: 'ไม่พบข้อมูลผู้ใช้' }; }
+
+    const scope = rxScope(query);
+    if ('error' in scope) { set.status = 400; return { success: false, message: scope.error }; }
+    const { from, to, base } = scope;
+
+    const { holidays, holidaysReady } = await loadHolidays(from, to);
+
+    const mix = nurse`
+         COUNT(*)::int                                          AS orders
+        ,COUNT(*) FILTER (WHERE priority = 'stat')::int         AS stat
+        ,COUNT(*) FILTER (WHERE priority = 'discharge')::int    AS discharge
+        ,COUNT(*) FILTER (WHERE priority = 'routine')::int      AS routine`;
+
+    const x = slotted(base, holidays);
+
+    try {
+        const [profile, byDayHour, wardHour, dowHour, [first]] = await Promise.all([
+            nurse`
+                WITH ${x},
+                f AS (
+                    SELECT rx_order_id, COUNT(*)::int AS pages, BOOL_OR(mime_type = 'application/pdf') AS pdf
+                    FROM rx_order_files WHERE rx_order_id IN (SELECT rx_order_id FROM b)
+                    GROUP BY rx_order_id
+                )
+                SELECT
+                     CASE WHEN GROUPING(off) = 1 THEN 'all' WHEN off THEN 'off' ELSE 'work' END AS day_type
+                    ,CASE WHEN GROUPING(hour) = 0 THEN 'hour' WHEN GROUPING(shift) = 0 THEN 'shift' ELSE 'total' END AS grain
+                    ,shift, hour
+                    ,${mix}
+                    ,COUNT(DISTINCT hn)::int                               AS patients
+                    ,COUNT(DISTINCT ward)::int                             AS wards
+                    ,COUNT(*) FILTER (WHERE tube_feed)::int                AS tube_feed
+                    ,COUNT(*) FILTER (WHERE resend_of IS NOT NULL)::int    AS resends
+                    ,COUNT(*) FILTER (WHERE rejected_at IS NOT NULL)::int  AS rejected
+                    ,COUNT(*) FILTER (WHERE hn_source = 'manual')::int     AS hn_manual
+                    ,COUNT(*) FILTER (WHERE f.pdf)::int                    AS file_pdf
+                    ,COUNT(*) FILTER (WHERE f.pdf = false)::int            AS file_image
+                    ,COALESCE(SUM(f.pages), 0)::int                        AS pages
+                    ,${slaCols()}
+                    ,percentile_cont(0.5) WITHIN GROUP (ORDER BY t_first)  AS t_first_p50
+                    ,percentile_cont(0.9) WITHIN GROUP (ORDER BY t_first)  AS t_first_p90
+                    ,percentile_cont(0.5) WITHIN GROUP (ORDER BY t_lead)   AS t_lead_p50
+                    ,percentile_cont(0.9) WITHIN GROUP (ORDER BY t_lead)   AS t_lead_p90
+                FROM x LEFT JOIN f USING (rx_order_id)
+                GROUP BY GROUPING SETS ((), (off), (shift), (off, shift), (hour), (off, hour))`,
+
+            nurse`WITH ${x} SELECT d, off, hour, ${mix} FROM x GROUP BY d, off, hour ORDER BY d, hour`,
+
+            nurse`
+                WITH ${x}
+                SELECT ward, MAX(ward_name) AS ward_name, off, hour, ${mix}
+                FROM x GROUP BY ward, off, hour`,
+
+            nurse`
+                WITH ${x}
+                SELECT EXTRACT(ISODOW FROM submitted_at)::int AS dow, hour, ${mix}
+                FROM x GROUP BY 1, 2`,
+
+            /* วันที่เริ่มใช้ระบบ และวันนี้ตามเวลาฐานข้อมูล */
+            nurse`
+                SELECT TO_CHAR(MIN(submitted_at), 'YYYY-MM-DD') AS d, TO_CHAR(LOCALTIMESTAMP, 'YYYY-MM-DD') AS today
+                FROM rx_orders`,
+        ]);
+
+        /*
+          ตัวหารของ "เฉลี่ยต่อวัน" = วันปฏิทินที่มีระบบใช้จริง
+          วันก่อนเริ่มใช้ระบบและวันที่ยังมาไม่ถึงไม่นับ ไม่งั้นค่าเฉลี่ยต่ำกว่าจริง
+          ส่วนวันที่ใช้ระบบแล้วแต่ไม่มีใบ ต้องนับเป็นศูนย์
+        */
+        const start = first?.d && String(first.d) > from ? String(first.d) : from;
+        const end = first?.today && String(first.today) < to ? String(first.today) : to;
+        const off = new Set(holidays);
+        const calendar: { d: string; off: boolean }[] = [];
+        for (let ms = Date.parse(start); ms <= Date.parse(end); ms += 86_400_000) {
+            const day = new Date(ms);
+            const d = day.toISOString().slice(0, 10);
+            const wd = day.getUTCDay();
+            calendar.push({ d, off: wd === 0 || wd === 6 || off.has(d) });
+        }
+        const days = {
+            all: calendar.length,
+            work: calendar.filter(c => !c.off).length,
+            off: calendar.filter(c => c.off).length,
+        };
+
+        const counts = (r: Record<string, unknown>) => ({
+            orders: int(r.orders), stat: int(r.stat), discharge: int(r.discharge), routine: int(r.routine),
+        });
+
+        /* รายวัน × เวร รวมจากรายชั่วโมง และวันที่ใบเข้ามากที่สุดของแต่ละช่วง */
+        const zero = () => ({ orders: 0, stat: 0, discharge: 0, routine: 0 });
+        const byDate = new Map(calendar.map(c => [c.d, {
+            date: c.d, off: c.off, night: zero(), day: zero(), evening: zero(),
+        }]));
+        const peak = new Map<string, { n: number; date: string }>();
+        const bump = (key: string, n: number, date: string) => {
+            const p = peak.get(key);
+            if (!p || n > p.n) peak.set(key, { n, date });
+        };
+        for (const r of byDayHour) {
+            const row = byDate.get(String(r.d));
+            const c = counts(r);
+            if (row) {
+                const cell = row[shiftOf(int(r.hour))];
+                cell.orders += c.orders; cell.stat += c.stat; cell.discharge += c.discharge; cell.routine += c.routine;
+            }
+            for (const t of ['all', r.off ? 'off' : 'work']) bump(`${t}|hour|${int(r.hour)}`, c.orders, String(r.d));
+        }
+        for (const row of byDate.values()) {
+            for (const t of ['all', row.off ? 'off' : 'work']) {
+                SHIFT_KEYS.forEach((k, i) => { if (row[k].orders) bump(`${t}|shift|${i}`, row[k].orders, row.date); });
+                const sum = SHIFT_KEYS.reduce((a, k) => a + row[k].orders, 0);
+                if (sum) bump(`${t}|total|`, sum, row.date);
+            }
+        }
+
+        const shape = (r: Record<string, unknown>) => {
+            const grain = String(r.grain);
+            const slot = grain === 'hour' ? int(r.hour) : grain === 'shift' ? int(r.shift) : null;
+            const p = peak.get(`${r.day_type}|${grain}|${slot ?? ''}`);
+            return {
+                slot,
+                ...counts(r),
+                patients: int(r.patients), wards: int(r.wards),
+                tube_feed: int(r.tube_feed), resends: int(r.resends), rejected: int(r.rejected),
+                hn_manual: int(r.hn_manual),
+                file_pdf: int(r.file_pdf), file_image: int(r.file_image), pages: int(r.pages),
+                sla: { met: int(r.sla_met), n: int(r.sla_n), rate: pct(r.sla_met, r.sla_n) },
+                t_first: { p50: num(r.t_first_p50), p90: num(r.t_first_p90) },
+                t_lead: { p50: num(r.t_lead_p50), p90: num(r.t_lead_p90) },
+                peak: p ?? null,
+            };
+        };
+        const profiles = Object.fromEntries(DAY_KEYS.map(k => {
+            const rows = profile.filter(r => r.day_type === k);
+            const of = (g: string) => rows.filter(r => r.grain === g).map(shape).sort((a, b) => (a.slot ?? 0) - (b.slot ?? 0));
+            /* GROUPING SET ว่าง () คืนหนึ่งแถวเสมอแม้ไม่มีใบ แต่ชนิดวันที่ไม่มีใบจะไม่มีแถว */
+            return [k, { days: days[k], total: of('total')[0] ?? null, shift: of('shift'), hour: of('hour') }];
+        }));
+
+        return {
+            success: true,
+            data: {
+                range: { from, to, counted_from: start, counted_to: end },
+                holidays, holidays_ready: holidaysReady,
+                sla_seconds: RX_SLA_SECONDS,
+                profiles,
+                daily: [...byDate.values()],
+                ward_hour: wardHour.map(r => ({
+                    ward: int(r.ward), ward_name: sanitizeHTML(String(r.ward_name ?? `หอ ${r.ward}`)),
+                    off: r.off === true, hour: int(r.hour), ...counts(r),
+                })),
+                dow_hour: dowHour.map(r => ({ dow: int(r.dow), hour: int(r.hour), ...counts(r) })),
+            },
+        };
+    } catch (error) {
+        console.error('Rx arrivals error:', error);
+        set.status = 500;
+        return { success: false, message: 'Internal Server Error' };
+    }
+};
+
+/* ───────────────────────── รายงานใบส่งกลับ (ตีกลับ) ───────────────────────── */
+
+/**
+ * ใบที่ห้องยาส่งกลับ แยกตามช่วงเวลา × ประเภทที่ส่ง × หอ × กลุ่มเหตุผล (GET /rx/dashboard/rejects)
+ *
+ * ช่วงเวลานับจากเวลาที่หอส่งใบ ไม่ใช่เวลาที่ห้องยากดส่งกลับ
+ * ตัวตั้งกับตัวหารจึงเป็นใบชุดเดียวกัน อัตราส่งกลับไม่เกิน 100% และยอดตรงกับหน้าภาพรวม
+ *
+ * ส่งเป็นจำนวนต่อช่อง (ทั้งใบที่ส่งกลับและไม่ส่งกลับ) หน้าจอรวมเองได้ทุกมุม เพราะเป็นยอดนับล้วน ไม่มีมัธยฐาน
+ * ไม่มีรายใบ ข้อความเหตุผล หรือข้อมูลผู้ป่วย
+ */
+export const getRxRejects = async ({ query, user, set }: Context & { user?: unknown }) => {
+    const actor = await resolveActor(user);
+    if (!actor) { set.status = 401; return { success: false, message: 'ไม่พบข้อมูลผู้ใช้' }; }
+
+    const scope = rxScope(query);
+    if ('error' in scope) { set.status = 400; return { success: false, message: scope.error }; }
+    const { from, to, base } = scope;
+
+    const { holidays, holidaysReady } = await loadHolidays(from, to);
+    const x = slotted(base, holidays);
+
+    try {
+        const [cells, daily, categories] = await Promise.all([
+            nurse`
+                WITH ${x}
+                SELECT ward, MAX(ward_name) AS ward_name, off, hour, priority, COALESCE(tube_feed, false) AS tube
+                    ,CASE WHEN rejected_at IS NOT NULL THEN COALESCE(reject_category, 'unspecified') END AS category
+                    ,COUNT(*)::int AS n
+                FROM x GROUP BY ward, off, hour, priority, 6, 7`,
+            nurse`
+                WITH ${x}
+                SELECT d, off, priority, COALESCE(tube_feed, false) AS tube
+                    ,COUNT(*)::int AS orders, COUNT(*) FILTER (WHERE rejected_at IS NOT NULL)::int AS rejected
+                FROM x GROUP BY d, off, priority, 4 ORDER BY d`,
+            nurse`SELECT code, label FROM rx_reject_categories ORDER BY sort_order, label`,
+        ]);
+
+        /* ชื่อหอและชื่อกลุ่มส่งครั้งเดียว ไม่ซ้ำทุกช่อง */
+        const wards = new Map(cells.map(r => [int(r.ward), sanitizeHTML(String(r.ward_name ?? `หอ ${r.ward}`))]));
+        const used = new Set(cells.filter(r => r.category).map(r => String(r.category)));
+        const labels = new Map(categories.map(r => [String(r.code), sanitizeHTML(String(r.label))]));
+        const order = [...labels.keys(), ...[...used].filter(c => !labels.has(c))].filter(c => used.has(c));
+
+        return {
+            success: true,
+            data: {
+                range: { from, to },
+                holidays, holidays_ready: holidaysReady,
+                wards: [...wards].map(([ward, ward_name]) => ({ ward, ward_name })),
+                /* unspecified = ใบที่ส่งกลับก่อนมีกลุ่มเหตุผล */
+                categories: order.map(code => ({ code, label: labels.get(code) ?? (code === 'unspecified' ? 'ไม่ระบุกลุ่ม (ใบก่อนมีกลุ่ม)' : code) })),
+                cells: cells.map(r => ({
+                    ward: int(r.ward), off: r.off === true, hour: int(r.hour), priority: String(r.priority), tube: r.tube === true,
+                    category: r.category ? String(r.category) : null, n: int(r.n),
+                })),
+                daily: daily.map(r => ({
+                    date: String(r.d), off: r.off === true, priority: String(r.priority), tube: r.tube === true,
+                    orders: int(r.orders), rejected: int(r.rejected),
+                })),
+            },
+        };
+    } catch (error) {
+        console.error('Rx rejects error:', error);
         set.status = 500;
         return { success: false, message: 'Internal Server Error' };
     }

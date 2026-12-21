@@ -8,7 +8,7 @@ import {
 } from '../controllers/rxOrderController';
 import { readRxHn, listWardPatients, logClientReadError } from '../controllers/rxHnReaderController';
 import { getRxRetention } from '../controllers/rxRetentionController';
-import { getRxDashboard } from '../controllers/rxDashboardController';
+import { getRxDashboard, getRxArrivals, getRxRejects } from '../controllers/rxDashboardController';
 import { getRxInr, getRxRenal } from '../controllers/rxRenalController';
 import {
     listRejectCategories, createRejectCategory, updateRejectCategory, reorderRejectCategories,
@@ -137,6 +137,24 @@ export const rxOrderRoutes = new Elysia({ prefix: '/api/v1/rx' })
             priorities: t.Optional(t.String()),
         }),
         detail: { summary: 'Dashboard ระบบส่งใบสั่งยา — ปริมาณงาน เวลาแต่ละขั้น ความทันเวลา รายหอ รายคน (เฉพาะผลรวม ไม่มีข้อมูลผู้ป่วย)' },
+    })
+    .get('/dashboard/arrivals', getRxArrivals, {
+        query: t.Object({
+            from: t.Optional(t.String()),
+            to: t.Optional(t.String()),
+            wards: t.Optional(t.String()),
+            priorities: t.Optional(t.String()),
+        }),
+        detail: { summary: 'รายงานใบสั่งยาตามช่วงเวลา — รายเวร/รายชั่วโมง แยกวันทำการกับวันหยุด ความด่วน ลักษณะใบ และหอ (เฉพาะผลรวม ไม่มีข้อมูลผู้ป่วย)' },
+    })
+    .get('/dashboard/rejects', getRxRejects, {
+        query: t.Object({
+            from: t.Optional(t.String()),
+            to: t.Optional(t.String()),
+            wards: t.Optional(t.String()),
+            priorities: t.Optional(t.String()),
+        }),
+        detail: { summary: 'รายงานใบส่งกลับ (ตีกลับ) — ตามช่วงเวลา ประเภทที่ส่ง หอ และกลุ่มเหตุผล (เฉพาะผลรวม ไม่มีข้อมูลผู้ป่วย)' },
     })
     .get('/retention', getRxRetention, {
         query: t.Object({ days: t.Optional(t.String()) }),
