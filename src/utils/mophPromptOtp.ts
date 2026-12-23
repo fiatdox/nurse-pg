@@ -125,7 +125,7 @@ const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 const TEAL = '#0f766e';
 const TEAL_DARK = '#134e4a';
 const TEAL_LIGHT = '#f0fdfa';
-const HOSPITAL = 'โรงพยาบาลพะเยา';
+export const HOSPITAL = 'โรงพยาบาลพะเยา';
 
 interface OtpCard { title: string; system: string; warn: string }
 const OTP_CARD = {
@@ -142,8 +142,6 @@ const OTP_CARD = {
 } satisfies Record<string, OtpCard>;
 
 const sendViaMophPrompt = async (d: OtpDelivery, text: string, card: OtpCard): Promise<void> => {
-    const env = (k: (typeof MOPH_ALERT_ENV)[number]) => process.env[k]!.trim();
-    const url = env('MOPH_ALERT_BASE_URL').replace(/\/+$/, '') + '/' + env('MOPH_ALERT_PATH').replace(/^\/+/, '');
     /* ไม่ใส่ชื่อผู้ใช้ในข้อความ — ใครเห็นแจ้งเตือนก็ไม่ได้ชื่อผู้ใช้ไปด้วย */
     const sub = `ใช้ได้ ${d.minutes} นาที`;
 
@@ -188,6 +186,39 @@ const sendViaMophPrompt = async (d: OtpDelivery, text: string, card: OtpCard): P
         }],
     };
 
+    const r = await postMophAlert(payload);
+    if (r.ok) return;
+    if (r.status === 0) throw new OtpSendError('เชื่อมต่อหมอพร้อมไม่ได้ กรุณาลองใหม่อีกครั้ง');
+
+    /* log แค่สถานะกับข้อความจากหมอพร้อม ไม่ลง body ทั้งก้อน (อาจสะท้อนเลขบัตรกลับมา) */
+    console.error('[MOPH Alert] ส่ง OTP ไม่สำเร็จ:', r.status, r.code, r.msg.slice(0, 200));
+    if (r.cidNotFound) {
+        throw new OtpSendError('เลขบัตรประชาชนของบัญชีนี้ยังไม่ได้ผูก LINE หมอพร้อม กรุณาเพิ่มเพื่อน LINE หมอพร้อมและยืนยันตัวตนก่อน');
+    }
+    throw new OtpSendError('หมอพร้อมไม่รับคำขอส่ง OTP กรุณาลองใหม่ หรือแจ้งผู้ดูแลระบบ');
+};
+
+/** ยังไม่ได้ตั้งค่า MOPH Alert ตัวไหนใน .env — ว่าง = พร้อมส่ง */
+export const mophAlertMissingEnv = () => MOPH_ALERT_ENV.filter(k => !process.env[k]?.trim());
+
+export interface MophAlertResult {
+    ok: boolean;
+    /** 0 = เชื่อมต่อไม่ได้เลย (timeout / DNS) */
+    status: number;
+    code: number;
+    msg: string;
+    /** เลขบัตรนี้ยังไม่ผูก LINE หมอพร้อม */
+    cidNotFound: boolean;
+}
+
+/**
+ * ยิง payload MOPH Alert v3.1 หนึ่งคำขอ — ใช้ร่วมกันระหว่าง OTP กับการแจ้งเตือนอื่น
+ * ไม่โยน error คืนผลให้ผู้เรียกตัดสินใจเอง · ไม่ลง log เลขบัตรหรือ client-key / secret-key
+ */
+export const postMophAlert = async (payload: Record<string, unknown>): Promise<MophAlertResult> => {
+    const env = (k: (typeof MOPH_ALERT_ENV)[number]) => process.env[k]!.trim();
+    const url = env('MOPH_ALERT_BASE_URL').replace(/\/+$/, '') + '/' + env('MOPH_ALERT_PATH').replace(/^\/+/, '');
+
     let res: Response;
     try {
         res = await fetch(url, {
@@ -202,7 +233,7 @@ const sendViaMophPrompt = async (d: OtpDelivery, text: string, card: OtpCard): P
         });
     } catch (err) {
         console.error('[MOPH Alert] เชื่อมต่อไม่ได้:', (err as Error)?.name ?? err);
-        throw new OtpSendError('เชื่อมต่อหมอพร้อมไม่ได้ กรุณาลองใหม่อีกครั้ง');
+        return { ok: false, status: 0, code: 0, msg: '', cidNotFound: false };
     }
 
     const raw = await res.text().catch(() => '');
@@ -210,13 +241,9 @@ const sendViaMophPrompt = async (d: OtpDelivery, text: string, card: OtpCard): P
     try { parsed = JSON.parse(raw); } catch { /* ไม่ใช่ JSON */ }
     const code = Number(parsed.message_code ?? 0);
     const msg = String(parsed.message ?? '');
-
-    if (code === 200 || (code === 0 && res.status === 200)) return;
-
-    /* log แค่สถานะกับข้อความจากหมอพร้อม ไม่ลง body ทั้งก้อน (อาจสะท้อนเลขบัตรกลับมา) */
-    console.error('[MOPH Alert] ส่ง OTP ไม่สำเร็จ:', res.status, code, msg.slice(0, 200));
-    if (msg.toLowerCase().includes('cid not found')) {
-        throw new OtpSendError('เลขบัตรประชาชนของบัญชีนี้ยังไม่ได้ผูก LINE หมอพร้อม กรุณาเพิ่มเพื่อน LINE หมอพร้อมและยืนยันตัวตนก่อน');
-    }
-    throw new OtpSendError('หมอพร้อมไม่รับคำขอส่ง OTP กรุณาลองใหม่ หรือแจ้งผู้ดูแลระบบ');
+    return {
+        ok: code === 200 || (code === 0 && res.status === 200),
+        status: res.status, code, msg,
+        cidNotFound: msg.toLowerCase().includes('cid not found'),
+    };
 };

@@ -5,6 +5,7 @@ import { sanitizeHTML } from '../utils/sanitize';
 import { toLocalDate, shiftOfTime, resolveActor } from '../utils/nursingRecord';
 import { calcNews2, ageGroupOf, ageYearsFrom, NEWS2_MIN_AGE, type Avpu } from '../utils/news2';
 import { applyPews, pewsBandOf, pewsColumnsReady } from '../utils/pews';
+import { notifyNews2 } from '../utils/news2Alert';
 
 /**
  * คอลัมน์ที่รับจาก client
@@ -380,6 +381,21 @@ export const saveVitalRecord = async ({ body, set, user }: Context & { user: any
             })}
             RETURNING *
         `;
+
+        /* NEWS2 ถึงเกณฑ์ → แจ้ง LINE หมอพร้อมของคนในหอ (เบื้องหลัง ไม่รอ ไม่ทำให้การบันทึกล้ม) */
+        if (news2) {
+            const row = saved[0] as Record<string, unknown>;
+            notifyNews2({
+                an,
+                wardCode: String(row.ward_code ?? ''),
+                wardName: String(row.ward_name ?? ''),
+                recordDatetime: new Date(String(row.record_datetime)),
+                news2,
+                actorUserId: Number(actor.userId) || null,
+                actorName: actor.fullname,
+                recordId: Number(row.id),
+            });
+        }
 
         return {
             success: true,
