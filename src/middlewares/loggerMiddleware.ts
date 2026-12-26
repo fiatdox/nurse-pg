@@ -80,6 +80,22 @@ const colorStatus = (status: number | string | undefined) => {
     return `\x1b[37m${s}\x1b[0m`; // White for others
 };
 
+/**
+ * งานเบื้องหลังที่ไม่ได้มาจากคำขอ HTTP — ออกเป็นแถวหน้าตาเดียวกับคำขอ ทั้งหน้าจอและไฟล์ access-*.log
+ * status ใช้ความหมายเดียวกับ HTTP: 200 ปกติ · 500 ผิดพลาด
+ */
+export const logJob = async (job: string, detail: string, status = 200, durationMs = 0) => {
+    const datetime = new Date().toLocaleString('th-TH', { timeZone: 'Asia/Bangkok', hour12: false }).replace(',', '');
+    const line = detail.replace(/[\r\n]+/g, ' ');
+    const took = `${Math.round(durationMs)}ms`.padEnd(8);
+    console.log(`${datetime} | ${'system'.padEnd(15)} | ${job.padEnd(10)} | \x1b[36mJOB\x1b[0m    | ${line.padEnd(30)} | ${took} | ${colorStatus(status)}`);
+    try {
+        await appendFile(getLogFileName(), `${new Date().toISOString()} | ${'system'.padEnd(15)} | ${job.padEnd(10)} | JOB    | ${line.padEnd(30)} | ${took} | ${status} | "-" | "-"\n`);
+    } catch (error) {
+        console.error('Error writing to log file:', error);
+    }
+};
+
 export const loggerMiddleware = (app: Elysia) =>
     app
         .derive({ as: 'global' }, () => ({ requestStart: Date.now() }))

@@ -132,7 +132,7 @@ pm2 save
    NSTE_ALERT_APP_URL=http://ที่อยู่หน้าเว็บ
    ```
 
-3. `pm2 restart nurse-pg` แล้วดู log ต้องขึ้นว่า `[NSTE alert] เปิดใช้งาน (mophnotify)`
+3. `pm2 restart nurse-pg` แล้วดู log ต้องขึ้นว่า `NSTE_ALERT | JOB | เปิดใช้งาน (mophnotify)` และหลังจากนั้นมีแถว `NSTE_ALERT` ทุก 1 นาที
 
 เครื่อง dev ให้ใช้ `console` หรือ `off` เท่านั้น ไม่งั้นข้อความจะเข้ากลุ่มจริง
 

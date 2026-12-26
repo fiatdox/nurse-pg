@@ -12,11 +12,12 @@
  * ชื่อผู้ป่วยแบบปกปิด (นายสมช*** ****) ไม่มี HN AN VN หรือเลขใบ Lab — ตามหาจากหอ/เตียง ต้นชื่อ เพศ อายุ และเวลา
  *
  * .env
- *   NSTE_ALERT_TRANSPORT = mophnotify (ส่งจริง) | console (พิมพ์สรุปลง log) | off (ค่าเริ่มต้น)
+ *   NSTE_ALERT_TRANSPORT = mophnotify (ส่งจริง) | console (ลง log อย่างเดียว ไม่ส่ง) | off (ค่าเริ่มต้น)
  *   MOPH_NOTIFY_BASE_URL · NSTE_CARE_CLIENT_ID · NSTE_CARE_SECRET_ID — กลุ่ม LINE ผูกกับคู่ client/secret นี้ ห้ามลง log
  *   NSTE_ALERT_APP_URL (ไม่บังคับ) — ที่อยู่หน้าเว็บ มีแล้วการ์ดจะมีปุ่มเปิดระบบ
  */
 import { nurse } from '../db';
+import { logJob } from '../middlewares/loggerMiddleware';
 import { alertExtras, recentHighTroponin, type AlertExtras, type DrugClass, type TropResult } from './nsteHis';
 import { HOSPITAL } from './mophPromptOtp';
 
@@ -216,8 +217,32 @@ const claim = async (r: TropResult): Promise<number | null> => {
 const seenInConsole = new Map<string, { value_num: number; flag: string }[]>();
 const doneInConsole = new Set<string>();
 
+const JOB = 'NSTE_ALERT';
+const KIND_TH: Record<NsteAlertKind, string> = { first: 'พบครั้งแรก', level: 'ขึ้นถึงระดับสูงมาก', rise: 'สูงขึ้นจากที่แจ้งไว้' };
+const NOT_SENT = 'ไม่ส่ง (ไม่ได้สูงขึ้นจากที่แจ้งไว้)';
+
+/**
+ * ลง log ทุกรอบ 1 แถว (รู้ว่ายังทำงานอยู่) และอีก 1 แถวต่อผลใหม่ พร้อม HN ให้ตามหาผู้ป่วยได้
+ * HN ลงเฉพาะครั้งที่พบ ไม่ซ้ำทุกนาที — ไฟล์ log มี HN แล้ว อย่าส่งออกนอกโรงพยาบาล (ลบเองใน 45 วัน)
+ */
 const scan = async (mode: string) => {
-    for (const r of await recentHighTroponin(LOOKBACK_HOURS)) {
+    const t0 = performance.now();
+    const results = await recentHighTroponin(LOOKBACK_HOURS);
+    const n = { sent: 0, skipped: 0, failed: 0 };
+    const logResult = (r: TropResult, what: string, status = 200) => logJob(JOB,
+        `พบ HN ${r.hn} · ${r.location}${r.bed ? ` เตียง ${r.bed}` : ''} · Troponin ${r.value} ${r.unit ?? ''} (รายงาน ${r.report_at.slice(11)}) → ${what}`, status);
+    await handleResults(mode, results, n, logResult);
+    const fresh = n.sent + n.skipped + n.failed;
+    await logJob(JOB, `เช็กผล ${LOOKBACK_HOURS} ชม. ล่าสุด: สูงกว่าเกณฑ์ ${results.length} ผล · `
+        + (fresh ? `ใหม่ ${fresh} (${mode === 'console' ? 'ถ้าเปิดจริงจะส่ง' : 'ส่ง'} ${n.sent} · ไม่ส่ง ${n.skipped} · ล้มเหลว ${n.failed})` : 'ไม่มีผลใหม่'),
+        n.failed ? 500 : 200, performance.now() - t0);
+};
+
+const handleResults = async (
+    mode: string, results: TropResult[], n: { sent: number; skipped: number; failed: number },
+    logResult: (r: TropResult, what: string, status?: number) => Promise<void>,
+) => {
+    for (const r of results) {
         if (mode === 'console') {
             const key = `${r.lab_order_number}|${r.lab_items_code}|${r.value}`;
             if (doneInConsole.has(key)) continue;
@@ -225,7 +250,8 @@ const scan = async (mode: string) => {
             const sent = seenInConsole.get(r.vn) ?? [];
             const kind = alertKind(r, sent);
             if (kind) seenInConsole.set(r.vn, [...sent, r]);
-            console.info(`[NSTE alert · console · ไม่ได้ส่งจริง] ${r.location} Troponin ${r.value} → ${kind ?? 'ไม่ส่ง'}`);
+            if (kind) n.sent++; else n.skipped++;
+            await logResult(r, kind ? `โหมด console ไม่ได้ส่งจริง (${KIND_TH[kind]})` : NOT_SENT);
             continue;
         }
         const id = await claim(r);
@@ -234,10 +260,12 @@ const scan = async (mode: string) => {
         const kind = alertKind(r, sent.map(x => ({ value_num: Number(x.value_num), flag: String(x.flag) })));
         if (!kind) {
             await nurse`UPDATE nste_alerts SET status = 'skipped', updated_at = now() WHERE alert_id = ${id}`;
+            n.skipped++;
+            await logResult(r, NOT_SENT);
             continue;
         }
         const extra = await alertExtras(r.vn).catch(e => {
-            console.error('[NSTE alert] ดึงข้อมูลประกอบไม่ได้ ส่งเฉพาะผลแล็บ:', (e as Error)?.message ?? e);
+            void logJob(JOB, `ดึงข้อมูลประกอบไม่ได้ ส่งเฉพาะผลแล็บ: ${(e as Error)?.message ?? e}`, 500);
             return null;
         });
         const error = await postMophNotify(buildNsteCard(r, kind, extra));
@@ -245,8 +273,8 @@ const scan = async (mode: string) => {
             UPDATE nste_alerts SET kind = ${kind}, status = ${error ? 'failed' : 'sent'}, last_error = ${error},
                    sent_at = ${error ? null : new Date()}, updated_at = now()
             WHERE alert_id = ${id}`;
-        if (error) console.error(`[NSTE alert] #${id} ส่งไม่สำเร็จ: ${error}`);
-        else console.info(`[NSTE alert] #${id} ส่งแล้ว (${kind})`);
+        if (error) n.failed++; else n.sent++;
+        await logResult(r, error ? `ส่งไม่สำเร็จ #${id}: ${error}` : `ส่งแล้ว #${id} (${KIND_TH[kind]})`, error ? 500 : 200);
     }
 };
 
@@ -254,34 +282,29 @@ export const startNsteAlert = () => {
     const mode = transport();
     if (mode === 'off') return;
     if (mode !== 'mophnotify' && mode !== 'console') {
-        console.error(`[NSTE alert] ไม่รู้จัก NSTE_ALERT_TRANSPORT=${mode}`);
+        void logJob(JOB, `ไม่รู้จัก NSTE_ALERT_TRANSPORT=${mode}`, 500);
         return;
     }
     const missing = mode === 'mophnotify' ? ENV.filter(k => !process.env[k]?.trim()) : [];
     if (missing.length) {
-        console.error(`[NSTE alert] ยังไม่ได้ตั้ง ${missing.join(' / ')} ใน .env`);
+        void logJob(JOB, `ยังไม่ได้ตั้ง ${missing.join(' / ')} ใน .env`, 500);
         return;
     }
     let running = false;
-    let lastError = '';
     const tick = async () => {
         if (running) return; // รอบก่อนยังไม่จบ (HIS หรือ MOPH ช้า) ไม่ซ้อน
         running = true;
         try {
             await scan(mode);
-            if (lastError) console.info('[NSTE alert] กลับมาทำงานปกติ');
-            lastError = '';
         } catch (e) {
             const msg = (e as { code?: string })?.code === '42P01'
                 ? 'ยังไม่มีตาราง nste_alerts (รัน sql/2026-12-26_nste_alerts.sql)' : String((e as Error)?.message ?? e);
-            /* ฐานข้อมูลล่มนาน ๆ ไม่ต้องพิมพ์ข้อความเดิมทุกนาที */
-            if (msg !== lastError) console.error('[NSTE alert] เช็กผลไม่สำเร็จ:', msg);
-            lastError = msg;
+            await logJob(JOB, `เช็กผลไม่สำเร็จ: ${msg}`, 500);
         } finally {
             running = false;
         }
     };
-    console.info(`[NSTE alert] เปิดใช้งาน (${mode}) เช็กผลทุก ${POLL_MS / 1000} วินาที`);
+    void logJob(JOB, `เปิดใช้งาน (${mode}) เช็กผลทุก ${POLL_MS / 1000} วินาที`);
     setTimeout(() => { void tick(); }, 10_000);
     setInterval(() => { void tick(); }, POLL_MS);
 };

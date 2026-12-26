@@ -268,6 +268,8 @@ export const maskName = (pname: unknown, fname: unknown): string | null => {
 export interface TropResult {
     /** ปกปิดแล้ว (maskName) — ชื่อเต็มไม่ออกจากฟังก์ชันนี้ */
     masked_name: string | null;
+    /** ใช้ใน log ของเซิร์ฟเวอร์เท่านั้น ห้ามใส่ในข้อความที่ส่งออก */
+    hn: string;
     vn: string; lab_order_number: string; lab_items_code: number; value: string; value_num: number;
     ref_upper: number; flag: 'high' | 'very_high'; unit: string | null;
     order_at: string | null; report_at: string; arrive_at: string | null;
@@ -280,7 +282,7 @@ export interface TropResult {
 /**
  * ผล Troponin ที่ห้องแล็บยืนยันแล้วภายใน N ชั่วโมงล่าสุด และสูงกว่าเกณฑ์ตามเพศ — เรียงเวลาสั่งเก่าไปใหม่
  * เกณฑ์ visit เดียวกับ candidatesOn: OPD/ER หรือผู้ป่วยในที่สั่งภายใน 1 วันหลังรับไว้
- * ไม่คืนชื่อเต็มและ HN โดยตั้งใจ ผลนี้ใช้ทำข้อความส่งออกนอกโรงพยาบาล
+ * ไม่คืนชื่อเต็มโดยตั้งใจ ผลนี้ใช้ทำข้อความส่งออกนอกโรงพยาบาล (hn มีไว้ลง log ในเซิร์ฟเวอร์เท่านั้น)
  */
 export const recentHighTroponin = async (hours: number): Promise<TropResult[]> => {
     const [rows] = await his.query<RowDataPacket[]>(
@@ -322,7 +324,7 @@ export const recentHighTroponin = async (hours: number): Promise<TropResult[]> =
             [r.hn, r.lab_items_code, r.vstdate, r.od, r.od, r.ot ?? '00:00']);
         const pv = before[0] ? numOf(before[0].lab_order_result) : null;
         out.push({
-            masked_name: maskName(r.pname, r.fname),
+            masked_name: maskName(r.pname, r.fname), hn: String(r.hn),
             vn: String(r.vn), lab_order_number: String(r.lab_order_number), lab_items_code: Number(r.lab_items_code),
             value: String(r.lab_order_result).trim(), value_num, ref_upper, flag, unit: s(r.lab_items_unit),
             order_at: dt(r.od, r.ot), report_at: dt(r.pd, r.pt)!, arrive_at: s(r.er_at) ?? dt(r.vstdate, r.vsttime),
