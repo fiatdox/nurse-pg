@@ -253,7 +253,21 @@ export const namesOf = async (hns: string[]) => {
 
 /* ---------- ผล Troponin ที่เพิ่งออก (ใช้แจ้งเตือนเข้ากลุ่ม LINE) ---------- */
 
+/**
+ * ชื่อแบบปกปิดสำหรับข้อความที่ออกนอกโรงพยาบาล: "นายสมชาย ใจดี" → "นายสมช*** ****"
+ * แสดงคำนำหน้า + ต้นชื่อไม่เกิน 3 ตัว และเหลือปิดไว้อย่างน้อย 1 ตัวเสมอ · จำนวน * คงที่ ไม่บอกความยาวชื่อ
+ * นับเป็นตัวที่ตาเห็น (สระ/วรรณยุกต์ติดไปกับพยัญชนะ) ไม่ตัดกลางตัว
+ */
+export const maskName = (pname: unknown, fname: unknown): string | null => {
+    const first = String(fname ?? '').trim();
+    if (!first) return null;
+    const chars = first.match(/[^\p{M}ำ][\p{M}ำ]*/gu) ?? [];
+    return `${String(pname ?? '').trim()}${chars.slice(0, Math.max(0, Math.min(3, chars.length - 1))).join('')}*** ****`;
+};
+
 export interface TropResult {
+    /** ปกปิดแล้ว (maskName) — ชื่อเต็มไม่ออกจากฟังก์ชันนี้ */
+    masked_name: string | null;
     vn: string; lab_order_number: string; lab_items_code: number; value: string; value_num: number;
     ref_upper: number; flag: 'high' | 'very_high'; unit: string | null;
     order_at: string | null; report_at: string; arrive_at: string | null;
@@ -266,7 +280,7 @@ export interface TropResult {
 /**
  * ผล Troponin ที่ห้องแล็บยืนยันแล้วภายใน N ชั่วโมงล่าสุด และสูงกว่าเกณฑ์ตามเพศ — เรียงเวลาสั่งเก่าไปใหม่
  * เกณฑ์ visit เดียวกับ candidatesOn: OPD/ER หรือผู้ป่วยในที่สั่งภายใน 1 วันหลังรับไว้
- * ไม่คืนชื่อและ HN โดยตั้งใจ ผลนี้ใช้ทำข้อความส่งออกนอกโรงพยาบาล
+ * ไม่คืนชื่อเต็มและ HN โดยตั้งใจ ผลนี้ใช้ทำข้อความส่งออกนอกโรงพยาบาล
  */
 export const recentHighTroponin = async (hours: number): Promise<TropResult[]> => {
     const [rows] = await his.query<RowDataPacket[]>(
@@ -275,7 +289,7 @@ export const recentHighTroponin = async (hours: number): Promise<TropResult[]> =
                 DATE_FORMAT(h.report_date, '%Y-%m-%d') AS pd, TIME_FORMAT(h.report_time, '%H:%i') AS pt,
                 v.vn, DATE_FORMAT(v.vstdate, '%Y-%m-%d') AS vstdate, TIME_FORMAT(v.vsttime, '%H:%i') AS vsttime,
                 DATE_FORMAT(e.enter_er_time, '%Y-%m-%d %H:%i') AS er_at, k.department AS clinic,
-                p.sex, DATE_FORMAT(p.birthday, '%Y-%m-%d') AS birthday, w.name AS ward_name, a.bedno
+                p.pname, p.fname, p.sex, DATE_FORMAT(p.birthday, '%Y-%m-%d') AS birthday, w.name AS ward_name, a.bedno
          FROM lab_head h
          JOIN lab_order o ON o.lab_order_number = h.lab_order_number
          LEFT JOIN lab_items li ON li.lab_items_code = o.lab_items_code
@@ -308,6 +322,7 @@ export const recentHighTroponin = async (hours: number): Promise<TropResult[]> =
             [r.hn, r.lab_items_code, r.vstdate, r.od, r.od, r.ot ?? '00:00']);
         const pv = before[0] ? numOf(before[0].lab_order_result) : null;
         out.push({
+            masked_name: maskName(r.pname, r.fname),
             vn: String(r.vn), lab_order_number: String(r.lab_order_number), lab_items_code: Number(r.lab_items_code),
             value: String(r.lab_order_result).trim(), value_num, ref_upper, flag, unit: s(r.lab_items_unit),
             order_at: dt(r.od, r.ot), report_at: dt(r.pd, r.pt)!, arrive_at: s(r.er_at) ?? dt(r.vstdate, r.vsttime),

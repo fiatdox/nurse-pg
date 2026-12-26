@@ -9,7 +9,7 @@
  *   rise  — สูงขึ้นจากค่าล่าสุดที่แจ้งไป ≥ 20%
  * นอกนั้นไม่ส่ง (ค่าทรงหรือลดลง) เพื่อไม่ให้กลุ่มชินกับเสียงเตือน
  *
- * ข้อความไม่มีชื่อ HN AN VN หรือเลขใบ Lab — ตามหาผู้ป่วยจากหอ/เตียง เพศ อายุ และเวลา
+ * ชื่อผู้ป่วยแบบปกปิด (นายสมช*** ****) ไม่มี HN AN VN หรือเลขใบ Lab — ตามหาจากหอ/เตียง ต้นชื่อ เพศ อายุ และเวลา
  *
  * .env
  *   NSTE_ALERT_TRANSPORT = mophnotify (ส่งจริง) | console (พิมพ์สรุปลง log) | off (ค่าเริ่มต้น)
@@ -86,7 +86,8 @@ export const buildNsteCard = (r: TropResult, kind: NsteAlertKind, extra: AlertEx
     const given = extra ? MED_LABEL.filter(([k]) => extra.meds[k]) : [];
     const notFound = extra ? MED_LABEL.filter(([k]) => !extra.meds[k]) : [];
     const rows: [string, string][] = [
-        ['ผู้ป่วย', [r.sex, r.age_y === null ? null : `อายุ ${r.age_y} ปี`].filter(Boolean).join(' ') || '-'],
+        ...(r.masked_name ? [['ชื่อผู้ป่วย', r.masked_name] as [string, string]] : []),
+        [r.masked_name ? 'เพศ/อายุ' : 'ผู้ป่วย', [r.sex, r.age_y === null ? null : `อายุ ${r.age_y} ปี`].filter(Boolean).join(' ') || '-'],
         ['มาถึง', `${thaiDt(r.arrive_at)} (${r.entry_point})`],
         ['สั่งตรวจ', thaiDt(r.order_at)],
         ['รายงานผล', `${thaiDt(r.report_at)}${wait === null ? '' : ` · ${durationTh(wait)} หลังมาถึง`}`],
