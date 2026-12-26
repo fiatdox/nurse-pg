@@ -68,7 +68,7 @@ export const writeReadLog = (r: ReadLogRow) => {
             client_source: r.client_source === 'pdf_text' || r.client_source === 'barcode' ? r.client_source : null,
             client_stage: r.client_stage === 'prepare' || r.client_stage === 'request' ? r.client_stage : null,
             client_error: str(r.client_error, 200),
-            engine: r.engine === 'tesseract' || r.engine === 'paddle' ? r.engine : null,
+            engine: r.engine && ['tesseract', 'paddle', 'paddle_s', 'paddle_m'].includes(r.engine) ? r.engine : null,
             region: r.region === 'roi' || r.region === 'full' ? r.region : null,
             queue_depth: int(r.queue_depth, 0, 32767),
             queue_wait_ms: int(r.queue_wait_ms, 0, 2147483647),

@@ -26,6 +26,7 @@ import { rxOrderRoutes } from "./routes/rxOrderRoutes";
 import { rxRealtimeRoutes, setRealtimeServer } from "./realtime";
 import { orRealtimeRoutes } from "./orRealtime";
 import { startRxRetention } from "./controllers/rxRetentionController";
+import { startNsteAlert } from "./utils/nsteAlert";
 import { vendorAdminRoutes } from "./routes/vendorAdminRoutes";
 import { orBoardRoutes, orBookingRoutes } from "./routes/orBookingRoutes";
 
@@ -112,6 +113,9 @@ setRealtimeServer(app.server);
 
 /* ลบไฟล์ภาพใบสั่งยาที่เก็บครบกำหนด (ค่าตั้งใน system_settings) รอบแรกหลังเปิดเครื่อง 1 นาที แล้วทุก 6 ชั่วโมง */
 startRxRetention();
+
+/* แจ้งผล Troponin สูงกว่าเกณฑ์เข้ากลุ่ม LINE ของทีม NSTE-CARE — ทำงานเมื่อตั้ง NSTE_ALERT_TRANSPORT ใน .env เท่านั้น */
+startNsteAlert();
 
 console.log(
   `🦊 Elysia is running at ${app.server?.hostname}:${app.server?.port}`

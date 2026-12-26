@@ -118,13 +118,39 @@ export const setAiSetting = async ({ body, set, user }: Context & { user: any })
 
 // ---------- เครื่องมือ OCR ที่ใช้อ่าน HN จากภาพใบสั่งยา ----------
 
-export type OcrEngine = 'tesseract' | 'paddle';
-const OCR_ENGINES: OcrEngine[] = ['tesseract', 'paddle'];
+export type OcrEngine = 'tesseract' | 'paddle' | 'paddle_small' | 'paddle_medium';
+const OCR_ENGINES: OcrEngine[] = ['tesseract', 'paddle', 'paddle_small', 'paddle_medium'];
+
+const OCR_LABEL: Record<OcrEngine, string> = {
+    tesseract: 'Tesseract',
+    paddle: 'PaddleOCR (PP-OCRv6 tiny)',
+    paddle_small: 'PaddleOCR (PP-OCRv6 small + หมุนภาพ)',
+    paddle_medium: 'PaddleOCR (PP-OCRv6 medium + หมุนภาพ)',
+};
 
 /** เครื่องมือ OCR ที่ตั้งไว้ — อ่านค่าไม่ได้ใช้ tesseract ซึ่งเป็นตัวเดิมที่ทดสอบกับใบจริงมาแล้ว */
 export const rxOcrEngine = async (): Promise<OcrEngine> => {
     const v = await readSetting<{ engine?: string }>('rx_ocr_engine', { engine: 'tesseract' });
     return OCR_ENGINES.includes(v?.engine as OcrEngine) ? (v.engine as OcrEngine) : 'tesseract';
+};
+
+/**
+ * เครื่องมือไหนพร้อมใช้บนเซิร์ฟเวอร์นี้จริง — ไม่ให้แอดมินเลือกตัวที่ยังไม่ได้ติดตั้ง
+ * (เลือกไปก็ถอยไป tesseract ทุกคำขอ แต่หน้าจอจะบอกว่าใช้ตัวใหม่อยู่ ซึ่งหลอกตา)
+ */
+const ocrAvailability = async (): Promise<Record<OcrEngine, { ok: boolean; reason?: string }>> => {
+    const { paddleModelsReady } = await import('../utils/paddleOcr');
+    const [tiny, small, medium] = await Promise.all([
+        paddleModelsReady('tiny'), paddleModelsReady('small'), paddleModelsReady('medium'),
+    ]);
+    return {
+        tesseract: { ok: true },
+        paddle: tiny ? { ok: true } : { ok: false, reason: 'ไม่พบไฟล์โมเดล PP-OCRv6 tiny ใน assets/paddleocr' },
+        paddle_small: small ? { ok: true } : { ok: false, reason: 'ไม่พบไฟล์โมเดล PP-OCRv6 small ใน assets/paddleocr' },
+        paddle_medium: medium
+            ? { ok: true }
+            : { ok: false, reason: 'ยังไม่ได้ดาวน์โหลดโมเดล PP-OCRv6 medium ลง assets/paddleocr (ดู INSTALL.md)' },
+    };
 };
 
 export const getOcrSetting = async ({ set, user }: Context & { user: any }) => {
@@ -137,6 +163,7 @@ export const getOcrSetting = async ({ set, user }: Context & { user: any }) => {
             success: true,
             data: {
                 engine: await rxOcrEngine(),
+                available: await ocrAvailability(),
                 updated_at: row?.updated_at ?? null,
                 updated_by: row?.updated_by ?? null,
                 can_manage: await isAdmin(user),
@@ -153,18 +180,23 @@ export const setOcrSetting = async ({ body, set, user }: Context & { user: any }
     const engine = String((body as { engine?: unknown } | undefined)?.engine ?? '') as OcrEngine;
     if (!OCR_ENGINES.includes(engine)) {
         set.status = 400;
-        return { success: false, message: 'engine ต้องเป็น tesseract หรือ paddle' };
+        return { success: false, message: `engine ต้องเป็น ${OCR_ENGINES.join(' / ')}` };
     }
     if (!(await isAdmin(user))) {
         set.status = 403;
         return { success: false, message: 'เฉพาะผู้ดูแลระบบเท่านั้นที่เปลี่ยนค่านี้ได้' };
+    }
+    const available = await ocrAvailability();
+    if (!available[engine].ok) {
+        set.status = 409;
+        return { success: false, message: `${OCR_LABEL[engine]} ยังใช้ไม่ได้: ${available[engine].reason ?? ''}` };
     }
     const username = String((user as { username?: unknown })?.username ?? '');
     try {
         const saved = await nurse`
             INSERT INTO system_settings (key, value, description, updated_at, updated_by)
             VALUES ('rx_ocr_engine', ${nurse.json({ engine })},
-                    'เครื่องมือ OCR อ่าน HN จากภาพใบสั่งยา (tesseract / paddle)', ${new Date()}, ${username})
+                    'เครื่องมือ OCR อ่าน HN จากภาพใบสั่งยา (tesseract / paddle / paddle_small / paddle_medium)', ${new Date()}, ${username})
             ON CONFLICT (key) DO UPDATE
             SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
             RETURNING updated_at, updated_by
@@ -172,8 +204,8 @@ export const setOcrSetting = async ({ body, set, user }: Context & { user: any }
         const row = saved[0] as Record<string, unknown>;
         return {
             success: true,
-            message: engine === 'paddle' ? 'เปลี่ยนเป็น PaddleOCR แล้ว' : 'เปลี่ยนเป็น Tesseract แล้ว',
-            data: { engine, updated_at: row.updated_at, updated_by: row.updated_by, can_manage: true },
+            message: `เปลี่ยนเป็น ${OCR_LABEL[engine]} แล้ว`,
+            data: { engine, available, updated_at: row.updated_at, updated_by: row.updated_by, can_manage: true },
         };
     } catch (error) {
         console.error('Set OCR setting error:', error);

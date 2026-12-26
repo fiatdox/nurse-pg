@@ -120,6 +120,52 @@ pm2 save
 
 ผู้รับคือรายชื่อในหน้า "ตั้งค่าหอผู้ป่วยปฏิบัติงาน" ของแต่ละหอ คนที่ยังไม่ได้ผูก LINE หมอพร้อมจะไม่ได้รับแจ้งเตือน
 
+## เปิดแจ้งเตือน NSTE-CARE (กลุ่ม LINE ผ่าน MOPH Notify)
+
+ปิดไว้เป็นค่าเริ่มต้น ระบบเช็กผล Troponin ใน HIS ทุก 1 นาที แล้วส่งเมื่อผลที่ยืนยันแล้วสูงกว่าเกณฑ์
+
+1. รัน `sql/2026-12-26_nste_alerts.sql` ในฐาน nurse (ตารางกันส่งซ้ำ)
+2. ตั้งใน `.env`: `MOPH_NOTIFY_BASE_URL` `NSTE_CARE_CLIENT_ID` `NSTE_CARE_SECRET_ID` และ
+
+   ```
+   NSTE_ALERT_TRANSPORT=mophnotify
+   NSTE_ALERT_APP_URL=http://ที่อยู่หน้าเว็บ
+   ```
+
+3. `pm2 restart nurse-pg` แล้วดู log ต้องขึ้นว่า `[NSTE alert] เปิดใช้งาน (mophnotify)`
+
+เครื่อง dev ให้ใช้ `console` หรือ `off` เท่านั้น ไม่งั้นข้อความจะเข้ากลุ่มจริง
+
+## ตัวเลือก OCR เพิ่มเติม (หน้า "ตั้งค่า OCR อ่าน HN")
+
+### PaddleOCR (PP-OCRv6 small + หมุนภาพ)
+
+ไฟล์โมเดลมากับ git แล้ว (`assets/paddleocr/PP-OCRv6_small_*`) หลัง `git pull` + `pm2 reload nurse-pg` เลือกในหน้าตั้งค่าได้เลย
+
+### PaddleOCR (PP-OCRv6 medium + หมุนภาพ) — ต้องดาวน์โหลดโมเดลเพิ่ม
+
+แม่นกว่า small แต่ช้ากว่าและกินหน่วยความจำมากกว่า ไฟล์โมเดลรวม ≈ 139 MB จึง**ไม่เก็บใน git**
+(ใช้พจนานุกรม `ppocrv6_dict.txt` ตัวเดียวกับ small ซึ่งมากับ git แล้ว)
+
+```bash
+cd /path/to/nurse-pg/assets/paddleocr
+B=https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main
+curl -fL -o PP-OCRv6_medium_det.ort $B/detection/ort/PP-OCRv6_medium_det.ort
+curl -fL -o PP-OCRv6_medium_rec.ort $B/recognition/ort/PP-OCRv6_medium_rec.ort
+sha256sum PP-OCRv6_medium_*.ort
+```
+
+ค่า sha256 ที่ต้องได้:
+
+```text
+b3fad30d6dde47fd015d92a10f6cddf5969d910c6460d2f9b82de59e97931738  PP-OCRv6_medium_det.ort
+14bf37252c87d2359764466c751d17787a28c9c5cbd5d64059a6f49b9dbd4ab4  PP-OCRv6_medium_rec.ort
+```
+
+เครื่องที่ออกอินเทอร์เน็ตไม่ได้: ดาวน์โหลดบนเครื่องอื่นแล้วคัดลอกสองไฟล์นี้มาวางใน `assets/paddleocr/`
+ไม่ต้องรีสตาร์ต หน้าตั้งค่า OCR จะเลือก medium ได้เอง (ถ้ายังไม่มีไฟล์ ตัวเลือกนี้กดไม่ได้)
+อ่านพังระหว่างใช้งาน ระบบถอยไปใช้ Tesseract เอง พยาบาลยังอ่าน HN ได้
+
 ## ค่าที่ตั้งไว้ใน ecosystem.config.cjs
 
 | ค่า | ตั้งไว้ | เหตุผล |

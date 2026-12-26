@@ -47,8 +47,10 @@ export const systemRoutes = new Elysia({ prefix: '/api/v1/system' })
         detail: { summary: 'เครื่องมือ OCR ที่ใช้อ่าน HN จากภาพใบสั่งยา และผู้ใช้คนนี้แก้ได้หรือไม่' },
     })
     .put('/ocr-setting', setOcrSetting, {
-        body: t.Object({ engine: t.Union([t.Literal('tesseract'), t.Literal('paddle')]) }),
-        detail: { summary: 'เลือกเครื่องมือ OCR: tesseract / paddle (เฉพาะผู้ดูแลระบบ)' },
+        body: t.Object({
+            engine: t.Union([t.Literal('tesseract'), t.Literal('paddle'), t.Literal('paddle_small'), t.Literal('paddle_medium')]),
+        }),
+        detail: { summary: 'เลือกเครื่องมือ OCR: tesseract / paddle / paddle_small / paddle_medium (เฉพาะผู้ดูแลระบบ)' },
     })
     // วิธีแสดงไฟล์ใบสั่งยาหลายไฟล์ อ่านได้ทุกคน (ตัวดูไฟล์ต้องรู้) แก้ได้เฉพาะแอดมิน
     .get('/rx-file-view-setting', getRxFileViewSetting, {

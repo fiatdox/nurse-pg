@@ -46,3 +46,6 @@ uploads/
 
 # ไฟล์ Excel อ้างอิงของฝ่ายการพยาบาล (มีข้อมูลจริงของหน่วยงาน) ใช้อ่านสูตรในเครื่องเท่านั้น ห้ามเข้า git
 docs/
+
+# โมเดล PaddleOCR medium ≈ 139 MB ใหญ่เกินจะเก็บใน git ดาวน์โหลดตอนติดตั้ง (INSTALL.md)
+assets/paddleocr/PP-OCRv6_medium_*.ort

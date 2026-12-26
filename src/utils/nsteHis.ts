@@ -19,6 +19,8 @@ export const TARGET_ICD = ['R074', 'I200', 'I214'];
 
 const s = (v: unknown) => (v == null ? null : String(v));
 const clean = (v: unknown) => (v == null ? null : sanitizeHTML(String(v)));
+/** ผลแล็บเช่น ">26643.0" หรือ "<1.5" — ห้ามผ่าน sanitizeHTML เพราะจะกลายเป็น &gt; · หน้าจอ (React) escape ให้อยู่แล้ว */
+const resultText = (v: unknown) => (v == null ? null : String(v).trim());
 const numOf = (v: unknown): number | null => {
     const m = String(v ?? '').trim().match(/^[<>]?\s*(\d+(?:\.\d+)?)$/);
     return m ? Number(m[1]) : null;
@@ -192,7 +194,7 @@ export const candidatesOn = async (date: string): Promise<Candidate[]> => {
         const last = rows[rows.length - 1];
         return {
             count: rows.length,
-            max: { value: clean(top.lab_order_result), ...tropFlag(refs, top.lab_items_code, sex, top.lab_order_result) },
+            max: { value: resultText(top.lab_order_result), ...tropFlag(refs, top.lab_items_code, sex, top.lab_order_result) },
             delta_pct: rows.length > 1 && first !== null && first > 0 && topVal !== null ? Math.round(((topVal - first) / first) * 1000) / 10 : null,
             last_at: dt(last.od, last.ot),
         };
@@ -207,7 +209,7 @@ export const candidatesOn = async (date: string): Promise<Candidate[]> => {
             vn, hn: String(v.hn), an: s(v.an), name: String(clean(v.name) ?? '').trim(), sex: sexOf(v.sex),
             age_y: ageAt(s(v.birthday), String(v.vstdate)), visit_date: String(v.vstdate),
             arrive_at: s(v.er_at) ?? dt(v.vstdate, v.vsttime), entry_point: v.er_at ? 'ER' : 'OPD', clinic: clean(v.clinic),
-            trop_first: t ? { value: clean(t.first_value), order_at: s(t.order_at), ...tropFlag(refs, t.first_code, s(v.sex), t.first_value) } : null,
+            trop_first: t ? { value: resultText(t.first_value), order_at: s(t.order_at), ...tropFlag(refs, t.first_code, s(v.sex), t.first_value) } : null,
             icd10: codes, trigger: t ? 'troponin' : 'icd',
         };
     });
@@ -247,6 +249,75 @@ export const namesOf = async (hns: string[]) => {
         `SELECT hn, CONCAT(COALESCE(pname,''), COALESCE(fname,''), ' ', COALESCE(lname,'')) AS name, sex, DATE_FORMAT(birthday, '%Y-%m-%d') AS birthday
          FROM patient WHERE hn IN (?)`, [hns]);
     return new Map(rows.map(r => [String(r.hn), { name: String(clean(r.name) ?? '').trim(), sex: sexOf(r.sex), birthday: s(r.birthday) }]));
+};
+
+/* ---------- ผล Troponin ที่เพิ่งออก (ใช้แจ้งเตือนเข้ากลุ่ม LINE) ---------- */
+
+export interface TropResult {
+    vn: string; lab_order_number: string; lab_items_code: number; value: string; value_num: number;
+    ref_upper: number; flag: 'high' | 'very_high'; unit: string | null;
+    order_at: string | null; report_at: string; arrive_at: string | null;
+    sex: string | null; age_y: number | null; entry_point: 'ER' | 'OPD';
+    /** หอผู้ป่วยถ้ารับไว้แล้ว ไม่งั้นเป็น ER หรือชื่อคลินิก */
+    location: string; bed: string | null;
+    prev: { value: string; value_num: number; order_at: string | null } | null;
+}
+
+/**
+ * ผล Troponin ที่ห้องแล็บยืนยันแล้วภายใน N ชั่วโมงล่าสุด และสูงกว่าเกณฑ์ตามเพศ — เรียงเวลาสั่งเก่าไปใหม่
+ * เกณฑ์ visit เดียวกับ candidatesOn: OPD/ER หรือผู้ป่วยในที่สั่งภายใน 1 วันหลังรับไว้
+ * ไม่คืนชื่อและ HN โดยตั้งใจ ผลนี้ใช้ทำข้อความส่งออกนอกโรงพยาบาล
+ */
+export const recentHighTroponin = async (hours: number): Promise<TropResult[]> => {
+    const [rows] = await his.query<RowDataPacket[]>(
+        `SELECT h.lab_order_number, h.hn, o.lab_items_code, o.lab_order_result, li.lab_items_unit,
+                DATE_FORMAT(h.order_date, '%Y-%m-%d') AS od, TIME_FORMAT(h.order_time, '%H:%i') AS ot,
+                DATE_FORMAT(h.report_date, '%Y-%m-%d') AS pd, TIME_FORMAT(h.report_time, '%H:%i') AS pt,
+                v.vn, DATE_FORMAT(v.vstdate, '%Y-%m-%d') AS vstdate, TIME_FORMAT(v.vsttime, '%H:%i') AS vsttime,
+                DATE_FORMAT(e.enter_er_time, '%Y-%m-%d %H:%i') AS er_at, k.department AS clinic,
+                p.sex, DATE_FORMAT(p.birthday, '%Y-%m-%d') AS birthday, w.name AS ward_name, a.bedno
+         FROM lab_head h
+         JOIN lab_order o ON o.lab_order_number = h.lab_order_number
+         LEFT JOIN lab_items li ON li.lab_items_code = o.lab_items_code
+         LEFT JOIN ipt i ON h.department = 'IPD' AND i.an = h.vn
+         JOIN ovst v ON v.vn = CASE WHEN h.department = 'IPD' THEN i.vn ELSE h.vn END
+         LEFT JOIN ipt ai ON ai.an = v.an
+         LEFT JOIN iptadm a ON a.an = ai.an
+         LEFT JOIN ward w ON w.ward = ai.ward
+         LEFT JOIN er_regist e ON e.vn = v.vn
+         LEFT JOIN kskdepartment k ON k.depcode = v.main_dep
+         LEFT JOIN patient p ON p.hn = v.hn
+         WHERE h.order_date >= CURDATE() - INTERVAL 2 DAY AND o.lab_items_code IN (?)
+           AND h.confirm_report = 'Y' AND o.confirm = 'Y'
+           AND TIMESTAMP(h.report_date, h.report_time) >= NOW() - INTERVAL ? HOUR
+           AND (h.department = 'OPD' OR (h.department = 'IPD' AND DATEDIFF(h.order_date, i.regdate) BETWEEN 0 AND 1))
+         ORDER BY h.order_date, h.order_time, h.lab_order_number`, [TROP_CODES, hours]);
+    const refs = await tropRefs();
+    const out: TropResult[] = [];
+    for (const r of rows) {
+        const value_num = numOf(r.lab_order_result);
+        const { ref_upper, flag } = tropFlag(refs, r.lab_items_code, s(r.sex), r.lab_order_result);
+        if (value_num === null || ref_upper === null || (flag !== 'high' && flag !== 'very_high')) continue;
+        /* ครั้งก่อนหน้าในรอบการเจ็บป่วยเดียวกัน (ตั้งแต่วันที่มา) ใช้บอกว่าขึ้นหรือลง */
+        const [before] = await his.query<RowDataPacket[]>(
+            `SELECT o.lab_order_result, DATE_FORMAT(h.order_date, '%Y-%m-%d') AS od, TIME_FORMAT(h.order_time, '%H:%i') AS ot
+             FROM lab_head h JOIN lab_order o ON o.lab_order_number = h.lab_order_number
+             WHERE h.hn = ? AND o.lab_items_code = ? AND o.confirm = 'Y' AND h.order_date BETWEEN ? AND ?
+               AND TIMESTAMP(h.order_date, h.order_time) < TIMESTAMP(?, ?)
+             ORDER BY h.order_date DESC, h.order_time DESC LIMIT 1`,
+            [r.hn, r.lab_items_code, r.vstdate, r.od, r.od, r.ot ?? '00:00']);
+        const pv = before[0] ? numOf(before[0].lab_order_result) : null;
+        out.push({
+            vn: String(r.vn), lab_order_number: String(r.lab_order_number), lab_items_code: Number(r.lab_items_code),
+            value: String(r.lab_order_result).trim(), value_num, ref_upper, flag, unit: s(r.lab_items_unit),
+            order_at: dt(r.od, r.ot), report_at: dt(r.pd, r.pt)!, arrive_at: s(r.er_at) ?? dt(r.vstdate, r.vsttime),
+            sex: sexOf(s(r.sex)), age_y: ageAt(s(r.birthday), String(r.vstdate)), entry_point: r.er_at ? 'ER' : 'OPD',
+            location: String(r.ward_name ?? '').trim() || (r.er_at ? 'ห้องฉุกเฉิน (ER)' : String(r.clinic ?? '').trim() || 'ผู้ป่วยนอก'),
+            bed: r.ward_name ? String(r.bedno ?? '').trim() || null : null,
+            prev: pv === null ? null : { value: String(before[0].lab_order_result).trim(), value_num: pv, order_at: dt(before[0].od, before[0].ot) },
+        });
+    }
+    return out;
 };
 
 /* ---------- ข้อมูลทั้งเคส ---------- */
@@ -311,7 +382,7 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
         const orderAt = dt(r.od, r.ot);
         const mins = minutesDiff(firstAt, orderAt);
         return {
-            item: clean(r.lab_items_name), unit: clean(r.lab_items_unit), value: clean(r.lab_order_result), value_num: val,
+            item: clean(r.lab_items_name), unit: clean(r.lab_items_unit), value: resultText(r.lab_order_result), value_num: val,
             order_at: orderAt, receive_at: dt(r.rd, r.rt), report_at: dt(r.pd, r.pt),
             hour: mins === null ? null : Math.round(mins / 6) / 10,
             delta_pct: val !== null && first !== null && first > 0 && r !== tr[0] ? Math.round(((val - first) / first) * 1000) / 10 : null,
@@ -329,7 +400,7 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
          ORDER BY ABS(DATEDIFF(h.order_date, ?)), h.order_date`, [c.hn, renalCodes, addDays(c.visit_date, -30), labEnd, c.visit_date]);
     const pick = (codes: number[]) => {
         const r = rn.find(x => codes.includes(Number(x.lab_items_code)));
-        return r ? { value: clean(r.lab_order_result), date: s(r.od) } : null;
+        return r ? { value: resultText(r.lab_order_result), date: s(r.od) } : null;
     };
 
     /* วินิจฉัย */
@@ -440,6 +511,23 @@ export const caseSnapshot = async (c: { hn: string; vn: string; an: string | nul
 
 export type CaseSnapshot = Awaited<ReturnType<typeof caseSnapshot>>;
 export { minutesDiff, daysDiff };
+
+/** ข้อมูลประกอบการ์ดแจ้งเตือน (เรียกเฉพาะตอนจะส่ง) — ไม่คืนชื่อ HN AN และอาการสำคัญ (CC เป็นข้อความอิสระ อาจมีชื่อคนปน) */
+export const alertExtras = async (vn: string) => {
+    const v = await visitForCase(vn);
+    if (!v) return null;
+    const c = await caseSnapshot({ hn: v.hn, vn: v.vn, an: v.an, visit_date: v.visit_date });
+    return {
+        vitals: { bps: c.vitals.bps, bpd: c.vitals.bpd, pulse: c.vitals.pulse, rr: c.vitals.rr, o2sat: c.vitals.o2sat },
+        troponin: c.troponin.filter(t => t.value_num !== null && t.order_at)
+            .map(t => ({ value: String(t.value), value_num: Number(t.value_num), order_at: String(t.order_at) })),
+        /* เฉพาะหมวด I (ระบบไหลเวียนเลือด) กับ R (อาการ) — ovstdiag มีรหัสหัตถการ ICD-9 ปน และโรคอื่นไม่ควรออกไปในกลุ่ม LINE */
+        icd10: [...new Set([...c.diagnoses.opd, ...c.diagnoses.ipd].map(d => d.icd10))].filter(x => /^[IR]\d/.test(x)),
+        meds: Object.fromEntries(DRUG_CLASSES.map(k => [k, c.meds[k].first_at])) as Record<DrugClass, string | null>,
+        egfr: c.renal.egfr,
+    };
+};
+export type AlertExtras = NonNullable<Awaited<ReturnType<typeof alertExtras>>>;
 
 /* ---------- Dashboard: เวลาจาก HIS ของหลายเคสพร้อมกัน ---------- */
 

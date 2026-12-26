@@ -5,7 +5,7 @@ import { his, nurse } from '../db';
 import type { RowDataPacket } from 'mysql2';
 import { sanitizeHTML } from '../utils/sanitize';
 import { HN_LENGTH, padHn } from '../utils/hn';
-import { paddleRecognize } from '../utils/paddleOcr';
+import { paddleRecognize, paddleRecognizeOriented } from '../utils/paddleOcr';
 import { rxOcrEngine, type OcrEngine } from './systemSettingsController';
 import { rxChemo, opdVisitsToday, opdHnsToday } from './rxChemoController';
 import { loadBetween, loadSnap, memInfo, recentCpuPct, recordOcrJob, recordOcrQueue } from '../utils/serverLoad';
@@ -366,6 +366,8 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
     let ocrUnavailable = false;
     /** เครื่องมือที่ใช้อ่านจริงในคำขอนี้ (paddle ล้มแล้วถอยมา tesseract จะเป็น tesseract) */
     let engine: OcrEngine | null = null;
+    /** องศาที่หมุนภาพทั้งหน้าแล้วอ่านเจอ (เฉพาะ paddle_small / paddle_medium) — 0 = ไม่ได้หมุน */
+    let rotation = 0;
 
     if (b.file instanceof File && b.file.size > MAX_IMAGE_BYTES) {
         set.status = 413;
@@ -382,7 +384,8 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
         const at = performance.now();
         return serialize(task, () => { queueWait += performance.now() - at; });
     };
-    const ocr = async (file: File): Promise<string> => {
+    /** full = ภาพทั้งหน้า (ตัวเลือกที่หมุนภาพได้ จะหมุนเฉพาะภาพทั้งหน้า ไม่หมุนแถบ HN ที่หน้าจอตัดมา) */
+    const ocr = async (file: File, full = false): Promise<string> => {
         const buf = Buffer.from(await file.arrayBuffer());
         const tesseract = () => queued(async () => {
             const worker = await getWorker();
@@ -391,14 +394,25 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
         });
         if (engine === null) engine = await rxOcrEngine();
         try {
-            if (engine === 'paddle') {
+            if (engine !== 'tesseract') {
                 try {
-                    return await queued(() => withTimeout(paddleRecognize(buf)));
+                    if (engine === 'paddle') return await queued(() => withTimeout(paddleRecognize(buf, 'tiny')));
+                    const size = engine === 'paddle_medium' ? 'medium' : 'small';
+                    if (!full) return await queued(() => withTimeout(paddleRecognize(buf, size)));
+                    /* ทั้งหน้า: ท่าปกติไม่เจอเลขที่น่าเป็น HN ค่อยลองหมุน · แต่ละท่าเข้าคิวและมีเวลาจำกัดของตัวเอง */
+                    const r = await paddleRecognizeOriented(
+                        buf,
+                        size,
+                        text => strongHnsFrom(text).length > 0,
+                        task => queued(() => withTimeout(task())),
+                    );
+                    rotation = r.rotation;
+                    return r.text;
                 } catch (error) {
                     /* ข้อความ error ของไลบรารีพ่นซอร์สทั้งไฟล์ออกมา ตัดเหลือบรรทัดที่บอกสาเหตุ */
                     const m = error instanceof Error ? error.message : String(error);
                     if (m.includes('OCR timeout')) timedOut = true;
-                    console.error('PaddleOCR failed, falling back to tesseract:', m.split('\n').slice(-3).join(' ').slice(0, 300));
+                    console.error(`OCR ${engine} failed, falling back to tesseract:`, m.split('\n').slice(-3).join(' ').slice(0, 300));
                     engine = 'tesseract';
                 }
             }
@@ -471,7 +485,7 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
             /* roi อ่านพังแต่ทั้งหน้าอ่านได้ ไม่นับว่าล้มเหลว */
             ocrFailed = false;
             const tf = performance.now();
-            ocrText = await ocr(b.file);
+            ocrText = await ocr(b.file, true);
             fullMs = performance.now() - tf;
             for (const hn of strongHnsFrom(ocrText)) strongHits.add(hn);
             /* เลขจาก roi นำหน้า แล้วต่อด้วยเลขจากทั้งหน้าที่ยังไม่ซ้ำ */
@@ -480,7 +494,7 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
     } else if (b.file instanceof File) {
         region = 'full';
         const tf = performance.now();
-        ocrText = await ocr(b.file);
+        ocrText = await ocr(b.file, true);
         fullMs = performance.now() - tf;
         for (const hn of strongHnsFrom(ocrText)) strongHits.add(hn);
         await settle(hnCandidatesFrom(ocrText));
@@ -545,7 +559,8 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
         ...requestOrigin(request, server),
         ...clientFields(b),
         client_source: b.source,
-        engine, region, queue_depth: queueDepth, queue_wait_ms: queueWait,
+        /* คอลัมน์ engine ยาว 10 ตัวอักษร จึงเก็บ paddle_small / paddle_medium เป็น paddle_s / paddle_m */
+        engine: engine === 'paddle_small' ? 'paddle_s' : engine === 'paddle_medium' ? 'paddle_m' : engine, region, queue_depth: queueDepth, queue_wait_ms: queueWait,
         roi_ms: roiMs, full_ms: fullMs, total_ms: performance.now() - t0,
         cpu_before: cpuBefore, cpu_during: during.cpu, proc_cpu_during: during.proc,
         mem_free_mb: mem.free_mb, rss_mb: mem.rss_mb,
@@ -562,6 +577,7 @@ export const readRxHn = async ({ body, set, request, server, user }: ReadCtx) =>
         ocr_failed: ocrFailed,
         ocr_unavailable: ocrUnavailable,
         ocr_engine: engine,
+        ocr_rotation: rotation,
         /* อ่านจบที่บริเวณ HN (roi) หรือต้องอ่านทั้งหน้า — ไว้ดูว่าการตัดภาพช่วยได้กี่ใบ */
         ocr_region: region,
     };
