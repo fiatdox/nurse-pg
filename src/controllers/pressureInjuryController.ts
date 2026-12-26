@@ -33,7 +33,7 @@ const POA_HOURS = 24;
 const ALERTS = ['RED', 'ORANGE', 'YELLOW', 'BLUE', 'GREEN'] as const;
 type Alert = (typeof ALERTS)[number];
 const ALERT_DAYS: Record<Alert, number | null> = { RED: 1, ORANGE: 3, YELLOW: 5, BLUE: 7, GREEN: null };
-const ALERT_SQL = nurse`CASE
+export const ALERT_SQL = nurse`CASE
     WHEN r.details->>'alert_level' IN ('RED', 'ORANGE', 'YELLOW', 'BLUE', 'GREEN') THEN r.details->>'alert_level'
     WHEN r.total_score <= 9 OR (r.details->>'pi_found' = 'true' AND COALESCE(r.details->>'pi_stage', '') NOT IN ('', '1')) THEN 'RED'
     WHEN r.total_score <= 12 OR (r.details->>'pi_found' = 'true' AND r.details->>'pi_stage' = '1') THEN 'ORANGE'
